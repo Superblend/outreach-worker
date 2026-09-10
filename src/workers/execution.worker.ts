@@ -16,13 +16,21 @@ import { engagePost } from '../lib/unipile-engage-post';
 import { BatchWriter } from '../lib/batch-db';
 import { isPhantomMessageResult, isLinkedInMessageFollowUp } from '../lib/linkedin-helpers';
 import { isProviderUnavailableError } from '../lib/error-classification';
+import {
+  RESULT_BEARING_STEP_TYPES,
+  isSnapshotStale,
+  buildHealedCompletedEntry,
+  buildReusedInvitationEntry,
+  acceptanceRecheckDelayMs,
+  type PriorInvitation,
+} from '../lib/execution-heal';
 
 // Acceptance gate tuning (post-invitation follow-up messages). A regular
 // follow-up message can only land on a 1st-degree connection, so if the invite
 // hasn't been accepted yet we wait instead of firing a doomed attempt. Bounded
 // so a never-accepter eventually falls through to the normal send path.
+// Recheck cadence backs off with the invite's age — see acceptanceRecheckDelayMs.
 const ACCEPTANCE_MAX_WAIT_MS = 21 * 24 * 60 * 60 * 1000; // wait up to 21 days from the invite
-const ACCEPTANCE_RECHECK_MS = 12 * 60 * 60 * 1000;       // re-check ~twice a day while waiting
 
 /** Most recent linkedin_invitation executed_at (ms) found in an execution_log, or null. */
 function lastInvitationAtFromLog(log: any[]): number | null {
@@ -96,6 +104,10 @@ const MAX_EMAIL_RECONCILE = 3;               // resend attempts before giving up
 // Upstream provider (Gmail/Outlook/LinkedIn) unreachable from Unipile. Sized to
 // outlast a reconnect by a human rather than a network blip: 4h between tries,
 // clamped into the sequence's send window, 8 tries ≈ 3–4 active days.
+// A queued job whose execution isn't due for longer than this is a leftover
+// duplicate and is acked without running (see the freshness check).
+const NOT_DUE_GRACE_MS = 2 * 60_000;
+
 const PROVIDER_DEFER_MS = 4 * 60 * 60_000;
 const MAX_PROVIDER_DEFERRALS = 8;
 
@@ -306,6 +318,79 @@ async function getNextStepId(currentStepId: string, handle?: string): Promise<st
 
   const { data } = await (query as any).maybeSingle();
   return data?.target_step_id || null;
+}
+
+/**
+ * Move an execution past a step that was already handled (completed in the log,
+ * or with a success/skipped result row) without re-running it.
+ *
+ * Guarded on the current_step_id observed at the start of the job, like the main
+ * advance, so a concurrent advance wins cleanly instead of being overwritten.
+ * `newLog` replaces execution_log when the step's `completed` entry has to be
+ * backfilled; pass null to leave the log alone. `opts.extra` is merged into the
+ * update; `opts.completedReason` is recorded if this was the last step.
+ */
+async function advancePastHandledStep(
+  execution_id: string,
+  execution: any,
+  currentStep: any,
+  sequence: any,
+  newLog: any[] | null,
+  opts: { extra?: Record<string, unknown>; completedReason?: string } = {},
+): Promise<void> {
+  const nextStepId = await getNextStepId(currentStep.id);
+  const update: any = { ...opts.extra, updated_at: new Date().toISOString() };
+  if (newLog) update.execution_log = newLog;
+  if (nextStepId) {
+    update.current_step_id = nextStepId;
+    update.next_execution_at = (await enforceTimeWindow(new Date(), sequence)).toISOString();
+    if (execution.priority_cohort === 'low_priority') update.priority_cohort = 'in_flight';
+  } else {
+    update.status = 'completed';
+    if (opts.completedReason) {
+      update.completed_at = new Date().toISOString();
+      update.completed_reason = opts.completedReason;
+    }
+  }
+
+  const expectedStepId = (execution.current_step_id ?? null) as string | null;
+  const base = supabase.from('unipile_sequence_executions').update(update).eq('id', execution_id);
+  const guarded = expectedStepId === null
+    ? base.is('current_step_id', null)
+    : base.eq('current_step_id', expectedStepId);
+  const { data: advanced, error } = await guarded.select('id').maybeSingle();
+
+  if (error) throw error;
+  if (!advanced) {
+    console.log(`🪦 [stale-job] exec=${execution_id} step=${currentStep.id} reason=already_advanced (handled-step guard)`);
+    return;
+  }
+  console.log(`➡️ Execution ${execution_id} moved past handled step ${currentStep.id} → ${nextStepId ?? 'completed'}`);
+}
+
+/**
+ * Most recent successful invite from this LinkedIn account to the same person in
+ * another sequence, or null. Fail-open: any error (e.g. the RPC not deployed yet)
+ * returns null so the invite is sent exactly as before.
+ */
+async function findPriorInvitation(
+  execution_id: string,
+  accountId: string,
+  sequenceId: string,
+  linkedinUrl: string | null | undefined,
+): Promise<PriorInvitation | null> {
+  if (!linkedinUrl) return null;
+  const { data, error } = await (supabase.rpc('find_prior_linkedin_invitation', {
+    p_account_id: accountId,
+    p_exclude_sequence_id: sequenceId,
+    p_linkedin: linkedinUrl,
+  }) as any);
+  if (error) {
+    console.warn(`⚠️ [${execution_id}] prior-invitation lookup failed, sending normally: ${error.message}`);
+    return null;
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  return row?.step_result_id ? (row as PriorInvitation) : null;
 }
 
 async function enforceTimeWindow(proposedTime: Date, sequence: any): Promise<Date> {
@@ -539,6 +624,30 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
 
   try {
 
+  // Stale-snapshot guard. `execution` was read BEFORE the claim; if another job
+  // advanced or deferred this execution in between, acting on our copy would
+  // write old state back over the new (rewinding current_step_id, dropping log
+  // entries). Re-read now that we hold the claim and bail if anything moved —
+  // the finally block releases the claim and the next wake re-dispatches with
+  // fresh state.
+  {
+    const { data: fresh, error: freshErr } = await supabase
+      .from('unipile_sequence_executions')
+      .select('status, current_step_id, execution_log')
+      .eq('id', execution_id)
+      .single();
+    if (freshErr || !fresh) {
+      throw new Error(`Post-claim re-read failed for ${execution_id}: ${freshErr?.message ?? 'not found'}`);
+    }
+    if (isSnapshotStale(execution as any, fresh as any)) {
+      console.log(
+        `🪦 [stale-job] exec=${execution_id} reason=snapshot_changed_before_claim ` +
+          `(step ${(execution as any).current_step_id} → ${fresh.current_step_id}, status ${execution.status} → ${fresh.status})`,
+      );
+      return; // finally releases the claim
+    }
+  }
+
   // Defense-in-depth: re-check the time window here, even if the scanner already filtered.
   // A job can be enqueued during the window but processed after it closes (pacing requeue,
   // queue backlog, worker restart delay). Releasing the claim and rescheduling is safe
@@ -760,34 +869,29 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
     );
     if (alreadySentInLog) {
       console.log(`⏭️ [${execution_id}] Idempotency guard: step ${currentStep.id} already completed per execution_log, advancing`);
-      const nextStepId = await getNextStepId(currentStep.id);
-      if (nextStepId) {
-        const nextExecAt = await enforceTimeWindow(new Date(), sequence);
-        await supabase.from('unipile_sequence_executions')
-          .update({
-            current_step_id: nextStepId,
-            next_execution_at: nextExecAt.toISOString(),
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', execution_id);
-      } else {
-        await supabase.from('unipile_sequence_executions')
-          .update({ status: 'completed', updated_at: new Date().toISOString() })
-          .eq('id', execution_id);
-      }
+      await advancePastHandledStep(execution_id, execution, currentStep, sequence, null);
       return;
     }
   }
 
   // 8. Duplicate execution check (step_results table — secondary guard, may be missing if BatchWriter failed or step was cascade-deleted)
-  if (SENDING_STEP_TYPES.includes(currentStep.step_type)) {
+  //
+  // Also the heal path for an execution stranded after a successful action:
+  // the result row exists but current_step_id never moved on. The queue-level
+  // freshness check used to ack such jobs as `already_succeeded` and return,
+  // so this guard never ran and the orchestrator re-dispatched the execution
+  // forever at top priority — occupying the (sequence, account) in-flight
+  // budget and starving the rest of the campaign. Covers every step type that
+  // writes a result row, not only sends (a stranded profile visit starves the
+  // same way).
+  if (RESULT_BEARING_STEP_TYPES.includes(currentStep.step_type)) {
     // Also treat a phantom-guard skipped result as "already handled" so a retry doesn't
     // re-execute (and re-count) the step. The phantom guard writes 'skipped' before it
     // advances current_step_id; if that advance write failed and the job is retried we
     // land here with current_step_id still pointing at the skipped step.
     const { data: existingResult } = await (supabase
       .from('unipile_step_results')
-      .select('id, status')
+      .select('id, status, created_at, executed_at, unipile_message_id, unipile_chat_id, response_data')
       .eq('execution_id', execution_id)
       .eq('step_id', currentStep.id)
       .in('status', ['success', 'skipped']) as any).maybeSingle();
@@ -795,21 +899,37 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
     if (existingResult) {
       const label = existingResult.status === 'skipped' ? 'skipped (phantom guard)' : 'succeeded';
       console.log(`⏭️ Duplicate: step ${currentStep.id} already ${label}, advancing`);
-      const nextStepId = await getNextStepId(currentStep.id);
-      if (nextStepId) {
-        const nextExecAt = await enforceTimeWindow(new Date(), sequence);
-        await supabase.from('unipile_sequence_executions')
-          .update({
-            current_step_id: nextStepId,
-            next_execution_at: nextExecAt.toISOString(),
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', execution_id);
-      } else {
-        await supabase.from('unipile_sequence_executions')
-          .update({ status: 'completed', updated_at: new Date().toISOString() })
-          .eq('id', execution_id);
+      // A success whose `completed` entry never reached the log gets one now:
+      // the delay step that usually follows anchors on the last log entry, and
+      // the acceptance gate reads the invitation time from the log.
+      const hasCompletedEntry = executionLog.some(
+        (entry: any) => entry.step_id === currentStep.id && entry.action === 'completed',
+      );
+      // Same for an invitation satisfied by another sequence's invite whose
+      // advance didn't land (see the linkedin_invitation dedupe): without the
+      // entry, follow-ups wouldn't know an invite is pending.
+      const rd = existingResult.response_data ?? {};
+      const reusedInvite = existingResult.status === 'skipped' &&
+        rd.reason === 'already_invited_by_other_campaign' && rd.invited_at;
+      let healedLog: any[] | null = null;
+      if (!hasCompletedEntry && existingResult.status === 'success') {
+        healedLog = [...executionLog, buildHealedCompletedEntry(currentStep, existingResult)];
+      } else if (!hasCompletedEntry && reusedInvite) {
+        healedLog = [...executionLog, buildReusedInvitationEntry(currentStep, {
+          step_result_id: rd.source_step_result_id,
+          sequence_id: rd.source_sequence_id,
+          invited_at: rd.invited_at,
+          invitation_id: rd.invitation_id ?? null,
+        })];
       }
+      await advancePastHandledStep(execution_id, execution, currentStep, sequence, healedLog, reusedInvite ? {
+        extra: {
+          first_touch_done: true,
+          first_touch_at: (execution as any).first_touch_at ?? new Date().toISOString(),
+          ...((execution as any).priority_cohort === 'new_today' && { priority_cohort: 'in_flight' }),
+        },
+        completedReason: 'already_invited_by_other_campaign',
+      } : {});
       return;
     }
   }
@@ -1014,6 +1134,59 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         const accountId = assignedLinkedInAccountId || cfg.account_id;
         if (!accountId) throw new Error('Missing required LinkedIn account');
 
+        // Same-account dedupe. If another sequence already invited this person
+        // from this account, LinkedIn rejects a second invite (422) and the lead
+        // would be burned here. Reuse that invite instead and continue the
+        // sequence: follow-ups wait for it to be accepted. Email is never
+        // affected — this only runs at a LinkedIn invitation step.
+        const priorInvite = await findPriorInvitation(
+          execution_id, accountId, (execution as any).unipile_sequence_id, lead?.linkedin,
+        );
+        if (priorInvite) {
+          console.log(
+            `♻️ [${execution_id}] already invited from this account by sequence ${priorInvite.sequence_id} ` +
+              `at ${priorInvite.invited_at} — reusing that invite, not sending another`,
+          );
+          // Result row first (skipped: no send happened here) so a retry takes the
+          // duplicate guard instead of re-running this step.
+          await stepResultWriter.add({
+            execution_id,
+            step_id: currentStep.id,
+            lead_id: (execution as any).lead_id,
+            contact_id: (execution as any).contact_id,
+            step_type: 'linkedin_invitation',
+            status: 'skipped',
+            error_message: null,
+            unipile_message_id: priorInvite.invitation_id,
+            unipile_chat_id: null,
+            executed_at: new Date().toISOString(),
+            response_data: {
+              reason: 'already_invited_by_other_campaign',
+              source_sequence_id: priorInvite.sequence_id,
+              source_step_result_id: priorInvite.step_result_id,
+              invitation_id: priorInvite.invitation_id,
+              invited_at: priorInvite.invited_at,
+            },
+          });
+          await stepResultWriter.flush();
+          await advancePastHandledStep(
+            execution_id, execution, currentStep, sequence,
+            [...executionLog, buildReusedInvitationEntry(currentStep, priorInvite)],
+            {
+              // The lead is in motion (invited by this account), so it must not
+              // keep re-claiming a daily first-touch slot. The first-touch trigger
+              // only fires on sends, so set it here.
+              extra: {
+                first_touch_done: true,
+                first_touch_at: (execution as any).first_touch_at ?? new Date().toISOString(),
+                ...((execution as any).priority_cohort === 'new_today' && { priority_cohort: 'in_flight' }),
+              },
+              completedReason: 'already_invited_by_other_campaign',
+            },
+          );
+          return;
+        }
+
         const result = await sendLinkedInInvitation({
           account_id: accountId,
           lead,
@@ -1108,10 +1281,15 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
               if (!acceptedEvt) {
                 const conn = await checkConnection({ account_id: accountId, lead });
                 if (conn?.success && conn.connected === false) {
-                  const recheckAt = new Date(Date.now() + ACCEPTANCE_RECHECK_MS).toISOString();
+                  const recheckAt = new Date(Date.now() + acceptanceRecheckDelayMs(Date.now() - lastInviteMs)).toISOString();
                   await supabase.from('unipile_sequence_executions')
                     .update({
                       next_execution_at: recheckAt,
+                      // Rechecks are not time-critical: rank them below fresh
+                      // first-touches (cohortPriority: low_priority = 7) so a
+                      // large pending-invite pool can't monopolise the account.
+                      // Restored to in_flight when the lead moves on.
+                      priority_cohort: 'low_priority',
                       execution_log: [...executionLog, {
                         step_id: currentStep.id,
                         step_type: 'linkedin_message',
@@ -1152,10 +1330,14 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         // later instead of recording a failed send. Covers the cases the pre-send
         // acceptance gate can't see (e.g. a follow-up with no prior invitation in-log).
         if ((result as any)?.notConnected) {
-          const recheckAt = new Date(Date.now() + ACCEPTANCE_RECHECK_MS).toISOString();
+          const inviteMs = lastInvitationAtFromLog(executionLog);
+          const recheckAt = new Date(
+            Date.now() + acceptanceRecheckDelayMs(inviteMs ? Date.now() - inviteMs : null),
+          ).toISOString();
           await supabase.from('unipile_sequence_executions')
             .update({
               next_execution_at: recheckAt,
+              priority_cohort: 'low_priority', // see acceptance gate above
               execution_log: [...executionLog, {
                 step_id: currentStep.id,
                 step_type: 'linkedin_message',
@@ -1241,6 +1423,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
                 current_step_id: skipNextStepId,
                 next_execution_at: skipNextExecAt.toISOString(),
                 execution_log: [...executionLog, skipLogEntry],
+                ...((execution as any).priority_cohort === 'low_priority' && { priority_cohort: 'in_flight' }),
                 updated_at: new Date().toISOString(),
               })
               .eq('id', execution_id);
@@ -2106,6 +2289,8 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
   };
 
   if (stepResult?.chat_id) advanceUpdate.chat_id = stepResult.chat_id;
+  // Leaving an acceptance wait: back to normal follow-up priority.
+  if ((execution as any).priority_cohort === 'low_priority') advanceUpdate.priority_cohort = 'in_flight';
 
   // Fix 3: verify next step exists before advancing (guards against phantom step IDs from sequence rebuilds)
   const nextStepExists = steps.some((s: any) => s.id === nextStepId);
@@ -2238,10 +2423,19 @@ export function createAccountWorker(
       // ── Freshness check ──────────────────────────────────────────────────────────
       // Must run before pacing acquisition. Stale/completed jobs must ack and die
       // without burning a pacing slot or triggering worker.rateLimit.
+      //
+      // One exception: a success result for the step the execution is STILL on
+      // means the action happened but the advance never landed (stranded). Acking
+      // that job leaves the execution stranded for good, and the orchestrator keeps
+      // re-dispatching it at top priority — it held the whole in-flight budget of
+      // Shopify Layer LinkedIn only A for a week. Let it through, unpaced (no
+      // LinkedIn call happens on that path), to executeStep's duplicate guard (step
+      // 8), which backfills the log entry and advances.
+      let strandedAfterSuccess = false;
       if (stepId) {
         const { data: freshRow } = await supabase
           .from('unipile_sequence_executions')
-          .select('status, current_step_id')
+          .select('status, current_step_id, next_execution_at')
           .eq('id', execution_id)
           .single();
 
@@ -2253,6 +2447,21 @@ export function createAccountWorker(
           console.log(`🪦 [stale-job] exec=${execution_id} step=${stepId} reason=step_advanced (current=${freshRow.current_step_id})`);
           return;
         }
+        // Same step but no longer due: another job for this execution already ran
+        // it and deferred it (acceptance recheck, retry backoff, window/cap
+        // reschedule). The orchestrator re-dispatches with a fresh jobId on every
+        // wake, so duplicates pile up — Shopify Layer LinkedIn only B had ~470
+        // queued for 144 leads, each paying a 45-90s write-pacing wait and a live
+        // LinkedIn lookup (495 rechecks/day). The orchestrator dispatches at most
+        // NEAR_FUTURE_WINDOW_MS early with a matching BullMQ delay, so a job that
+        // runs well before next_execution_at is a leftover, not a real dispatch.
+        if (
+          freshRow.next_execution_at &&
+          new Date(freshRow.next_execution_at).getTime() > Date.now() + NOT_DUE_GRACE_MS
+        ) {
+          console.log(`🪦 [stale-job] exec=${execution_id} step=${stepId} reason=not_due (next=${freshRow.next_execution_at})`);
+          return;
+        }
         const { data: existingResult } = await (supabase
           .from('unipile_step_results')
           .select('id')
@@ -2260,8 +2469,10 @@ export function createAccountWorker(
           .eq('step_id', stepId)
           .eq('status', 'success') as any).maybeSingle();
         if (existingResult) {
-          console.log(`🪦 [stale-job] exec=${execution_id} step=${stepId} reason=already_succeeded`);
-          return;
+          // current_step_id === stepId was checked just above, so this is a stranded
+          // execution, not a duplicate of a job that already advanced it.
+          console.log(`🩹 [stranded] exec=${execution_id} step=${stepId} succeeded but never advanced — healing`);
+          strandedAfterSuccess = true;
         }
       }
       // ────────────────────────────────────────────────────────────────────────────
@@ -2297,7 +2508,7 @@ export function createAccountWorker(
       // write (invitation, message, voice_note). Each has its own
       // per-account counter so a fast profile_visit cadence doesn't slow
       // down the conservative invitation pacing on the same account.
-      if (channel === 'linkedin' && PACEABLE_LINKEDIN_STEP_TYPES.has(stepType ?? '')) {
+      if (channel === 'linkedin' && PACEABLE_LINKEDIN_STEP_TYPES.has(stepType ?? '') && !strandedAfterSuccess) {
         const cls = linkedInPacingClass(stepType ?? '');
         const waitMs = await acquireLinkedInSlot(entityId, stepType ?? '');
         if (waitMs > 0) {
@@ -2331,7 +2542,7 @@ export function createAccountWorker(
       // or per-(account, sequence)). Multiple workers for the same
       // account share the same Redis pacing key, so they take turns
       // automatically via the atomic Lua acquire script.
-      if (channel === 'email' && stepType === 'email') {
+      if (channel === 'email' && stepType === 'email' && !strandedAfterSuccess) {
         const waitMs = await acquireEmailSlot(entityId);
         if (waitMs > 0) {
           const newJobId = stepId
