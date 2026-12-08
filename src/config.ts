@@ -27,6 +27,13 @@ export const config = {
   },
   port: parseInt(process.env.PORT || '3000', 10),
 
+  // Public origin of the web app (Vercel), used to build unsubscribe links in
+  // campaign emails. Set APP_PUBLIC_URL per Railway environment. On this
+  // (staging) branch the fallback is the staging frontend, because the token
+  // only exists in the staging database — a prod link would 404 for the
+  // recipient. main falls back to the production domain instead.
+  appUrl: process.env.APP_PUBLIC_URL || 'https://layer-staging-three.vercel.app',
+
   // When true, any non-GET Unipile request is short-circuited to a fake success
   // response. Reads still hit Unipile so connection checks and profile lookups
   // work normally; only side-effecting calls (invites, messages, emails, etc.)
