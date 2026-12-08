@@ -6,7 +6,9 @@ const BASE_DELAY_MS = 2000;
 
 export async function unipileFetch(url: string, options?: RequestInit): Promise<Response> {
   const method = (options?.method || 'GET').toUpperCase();
-  if (config.dryRun && method !== 'GET') {
+  // A profile visit is a GET with notify=true, but the person sees it, so dry run blocks it too.
+  const notifies = /[?&]notify=true(&|$)/.test(url);
+  if (config.dryRun && (method !== 'GET' || notifies)) {
     const fakeId = `dry_run_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     console.warn(`[DRY_RUN] ${method} ${url} short-circuited; fake id=${fakeId}`);
     return new Response(
