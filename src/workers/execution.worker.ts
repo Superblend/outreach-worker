@@ -640,6 +640,23 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
 
   console.log(`🔄 [${execution_id}] Step: ${currentStep.step_type} (${currentStep.id})`);
 
+  // Per-person message: the founder (or Layer, approved by the founder) rewrote this
+  // step for this one person, usually after a signal such as a website visit. It
+  // replaces the step text for this execution only; {{variables}} still get filled.
+  const override = (execution as any).step_overrides?.[currentStep.id];
+  if (override && typeof override.text === 'string' && override.text.trim()) {
+    const text = override.text;
+    currentStep.configuration = {
+      ...(currentStep.configuration || {}),
+      ...(currentStep.step_type === 'email'
+        ? { body: text, ...(typeof override.subject === 'string' && override.subject.trim() ? { subject: override.subject } : {}) }
+        : currentStep.step_type === 'linkedin_invitation'
+          ? { invitation_message: text, message: text }
+          : { message_body: text, message: text }),
+    };
+    console.log(`✏️ [${execution_id}] Using the per-person message for step ${currentStep.id} (by ${override.by || 'founder'})`);
+  }
+
   // Auto-resolve missing LinkedIn account for LinkedIn steps
   if (!assignedLinkedInAccountId && LINKEDIN_STEP_TYPES.includes(currentStep.step_type)) {
     const { data: linkedInAccount } = await (supabase
