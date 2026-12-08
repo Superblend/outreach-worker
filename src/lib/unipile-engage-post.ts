@@ -1,6 +1,6 @@
-import { supabase } from '../supabase';
 import { config } from '../config';
 import { unipileFetch } from './unipile-fetch';
+import { resolveAccountRow } from './account-errors';
 
 interface EngagePostParams {
   account_id: string;
@@ -23,13 +23,9 @@ export async function engagePost(params: EngagePostParams): Promise<any> {
   const apiUrl = config.unipile.apiUrl;
 
   // Resolve Unipile account
-  const { data: accountRow, error: accountError } = await supabase
-    .from('unipile_accounts')
-    .select('account_id, status')
-    .eq('id', account_id)
-    .single();
+  const accountRow = await resolveAccountRow(account_id, 'account_id, status');
 
-  if (accountError || !accountRow) {
+  if (!accountRow) {
     return { success: false, error: `Account not found: ${account_id}` };
   }
 

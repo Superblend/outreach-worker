@@ -1,6 +1,6 @@
-import { supabase } from '../supabase';
 import { config } from '../config';
 import { unipileFetch } from './unipile-fetch';
+import { resolveAccountRow, describeUnipileError } from './account-errors';
 
 interface VisitProfileParams {
   account_id: string;
@@ -20,13 +20,9 @@ export async function visitProfile(params: VisitProfileParams): Promise<any> {
   const { account_id, lead } = params;
   const apiUrl = config.unipile.apiUrl;
 
-  const { data: accountRow, error: accountError } = await supabase
-    .from('unipile_accounts')
-    .select('account_id, status')
-    .eq('id', account_id)
-    .single();
+  const accountRow = await resolveAccountRow(account_id, 'account_id, status');
 
-  if (accountError || !accountRow) {
+  if (!accountRow) {
     return { success: false, error: `Account not found: ${account_id}` };
   }
 
@@ -49,7 +45,7 @@ export async function visitProfile(params: VisitProfileParams): Promise<any> {
   const data = await res.json().catch(() => null);
 
   if (!res.ok) {
-    return { success: false, error: data?.error || data?.message || `Profile visit failed: ${res.status}` };
+    return { success: false, error: describeUnipileError(data, res.status, 'Profile visit failed') };
   }
 
   return {

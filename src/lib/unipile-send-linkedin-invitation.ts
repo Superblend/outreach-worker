@@ -1,6 +1,6 @@
-import { supabase } from '../supabase';
 import { config } from '../config';
 import { unipileFetch } from './unipile-fetch';
+import { resolveAccountRow, describeUnipileError } from './account-errors';
 import { normalizeAndReplace } from './variable-replace';
 
 interface SendLinkedInInvitationParams {
@@ -23,13 +23,9 @@ export async function sendLinkedInInvitation(params: SendLinkedInInvitationParam
   const { account_id, lead } = params;
   const apiUrl = config.unipile.apiUrl;
 
-  const { data: accountRow, error: accountError } = await supabase
-    .from('unipile_accounts')
-    .select('account_id, status')
-    .eq('id', account_id)
-    .single();
+  const accountRow = await resolveAccountRow(account_id, 'account_id, status');
 
-  if (accountError || !accountRow) {
+  if (!accountRow) {
     return { success: false, error: `Account not found: ${account_id}` };
   }
 
@@ -55,7 +51,7 @@ export async function sendLinkedInInvitation(params: SendLinkedInInvitationParam
   const profileData = await profileRes.json().catch(() => null);
 
   if (!profileRes.ok) {
-    return { success: false, error: profileData?.error || profileData?.message || `Profile fetch failed: ${profileRes.status}` };
+    return { success: false, error: describeUnipileError(profileData, profileRes.status, 'Profile fetch failed') };
   }
 
   const providerId = profileData?.provider_id || null;
@@ -83,7 +79,7 @@ export async function sendLinkedInInvitation(params: SendLinkedInInvitationParam
   const inviteData = await inviteRes.json().catch(() => null);
 
   if (!inviteRes.ok) {
-    const errorMsg = inviteData?.error || inviteData?.message || inviteRes.statusText;
+    const errorMsg = describeUnipileError(inviteData, inviteRes.status, 'Invite failed');
     // Return partial data even on failure so webhook can match if a delayed acceptance arrives
     return {
       success: false,

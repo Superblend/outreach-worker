@@ -1,6 +1,6 @@
-import { supabase } from '../supabase';
 import { config } from '../config';
 import { unipileFetch } from './unipile-fetch';
+import { resolveAccountRow, describeUnipileError } from './account-errors';
 
 interface CheckConnectionParams {
   account_id: string;
@@ -20,18 +20,14 @@ export async function checkConnection(params: CheckConnectionParams): Promise<an
   const { account_id, lead } = params;
   const apiUrl = config.unipile.apiUrl;
 
-  const { data: accountRow, error: accountError } = await supabase
-    .from('unipile_accounts')
-    .select('account_id, status')
-    .eq('id', account_id)
-    .single();
+  const accountRow = await resolveAccountRow(account_id, 'account_id, status');
 
-  if (accountError || !accountRow) {
+  if (!accountRow) {
     return { success: false, connected: false, error: `Account not found: ${account_id}` };
   }
 
   if (accountRow.status !== 'active') {
-    return { success: false, connected: false, error: `Account not active` };
+    return { success: false, connected: false, error: `Account ${account_id} is not active (${accountRow.status})` };
   }
 
   const unipileAccountId = accountRow.account_id;
@@ -50,7 +46,7 @@ export async function checkConnection(params: CheckConnectionParams): Promise<an
   const profileData = await profileRes.json().catch(() => null);
 
   if (!profileRes.ok) {
-    return { success: false, connected: false, error: profileData?.error || `Profile fetch failed: ${profileRes.status}` };
+    return { success: false, connected: false, error: describeUnipileError(profileData, profileRes.status, 'Profile fetch failed') };
   }
 
   const providerId = profileData?.id || profileData?.provider_id;

@@ -1,6 +1,6 @@
-import { supabase } from '../supabase';
 import { config } from '../config';
 import { unipileFetch } from './unipile-fetch';
+import { resolveAccountRow, describeUnipileError } from './account-errors';
 import { normalizeAndReplace } from './variable-replace';
 
 interface SendLinkedInMessageParams {
@@ -27,13 +27,9 @@ export async function sendLinkedInMessage(params: SendLinkedInMessageParams): Pr
   const apiUrl = config.unipile.apiUrl;
 
   // Resolve the Unipile account
-  const { data: accountRow, error: accountError } = await supabase
-    .from('unipile_accounts')
-    .select('account_id, status')
-    .eq('id', account_id)
-    .single();
+  const accountRow = await resolveAccountRow(account_id, 'account_id, status');
 
-  if (accountError || !accountRow) {
+  if (!accountRow) {
     return { success: false, error: `Account not found: ${account_id}` };
   }
 
@@ -67,9 +63,9 @@ export async function sendLinkedInMessage(params: SendLinkedInMessageParams): Pr
 
   if (!profileRes.ok) {
     const errText = await profileRes.text().catch(() => '');
-    let errMsg = `Profile fetch failed (${profileRes.status})`;
-    try { errMsg = JSON.parse(errText)?.message || JSON.parse(errText)?.error || errMsg; } catch {}
-    return { success: false, error: errMsg };
+    let errBody: any = errText;
+    try { errBody = JSON.parse(errText); } catch {}
+    return { success: false, error: describeUnipileError(errBody, profileRes.status, 'Profile fetch failed') };
   }
 
   const profileData = await profileRes.json().catch(() => null);
@@ -117,11 +113,13 @@ export async function sendLinkedInMessage(params: SendLinkedInMessageParams): Pr
       console.warn(`[linkedin_message] Invite 2xx but no ID for ${publicIdentifier}, falling back to chat`);
     } else {
       const inviteStatus = inviteRes.status;
-      await inviteRes.text(); // consume body
+      const inviteText = await inviteRes.text().catch(() => ''); // consume body
 
       if (inviteStatus !== 422 && inviteStatus !== 400) {
         // Non-recoverable error
-        return { success: false, error: `Invite failed (${inviteStatus})` };
+        let inviteBody: any = inviteText;
+        try { inviteBody = JSON.parse(inviteText); } catch {}
+        return { success: false, error: describeUnipileError(inviteBody, inviteStatus, 'Invite failed') };
       }
       // 422 = already connected, 400 = message too long — fall through to chat
     }
@@ -167,7 +165,7 @@ export async function sendLinkedInMessage(params: SendLinkedInMessageParams): Pr
   const newChatData = await newChatRes.json().catch(() => null);
 
   if (!newChatRes.ok) {
-    return { success: false, error: newChatData?.message || newChatData?.error || `Chat create failed (${newChatRes.status})` };
+    return { success: false, error: describeUnipileError(newChatData, newChatRes.status, 'Chat create failed') };
   }
 
   return {
@@ -200,7 +198,7 @@ async function sendToChat(opts: {
   const data = await res.json().catch(() => null);
 
   if (!res.ok) {
-    return { success: false, error: data?.message || data?.error || `Chat send failed (${res.status})` };
+    return { success: false, error: describeUnipileError(data, res.status, 'Chat send failed') };
   }
 
   return {

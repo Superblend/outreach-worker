@@ -15,6 +15,54 @@ import { engagePost } from '../lib/unipile-engage-post';
 import { BatchWriter } from '../lib/batch-db';
 import { isPhantomMessageResult, isLinkedInMessageFollowUp } from '../lib/linkedin-helpers';
 import { releaseDispatchSlot } from '../orchestrator/dispatch-budget';
+import {
+  describeUnipileError,
+  isAccountLevelError,
+  isProviderAccountError,
+  isUuid,
+  markAccountNeedsReconnect,
+  resolveAccountRow,
+} from '../lib/account-errors';
+
+/**
+ * Account-level failure (disconnected LinkedIn, dead mailbox, unknown account):
+ * the person did nothing wrong, so the execution is PAUSED (never completed,
+ * first_touch_done untouched). The account is flagged when Unipile itself said
+ * it is unusable; `resume_executions_for_reconnected_account` (OAuth callback +
+ * health sweep) brings the execution back once the account is healthy.
+ */
+export async function pauseExecutionForAccountError(opts: {
+  executionId: string;
+  executionLog: any[];
+  stepId: string | null;
+  stepType: string | null;
+  accountRef: string | null | undefined;
+  error: string;
+}): Promise<void> {
+  const { executionId, executionLog, stepId, stepType, accountRef, error } = opts;
+  const now = new Date().toISOString();
+  const row = await resolveAccountRow(accountRef);
+  if (row && isProviderAccountError(error)) {
+    await markAccountNeedsReconnect(row.id, error);
+  }
+  await supabase.from('unipile_sequence_executions')
+    .update({
+      status: 'paused',
+      paused_reason: 'account_disconnected',
+      paused_at: now,
+      error_message: `Sender account needs attention: ${error}`.slice(0, 500),
+      last_error_at: now,
+      execution_log: [...executionLog, {
+        step_id: stepId, step_type: stepType,
+        action: 'account_error_paused', error,
+        account_id: row?.id || accountRef || null,
+        executed_at: now,
+      }],
+      updated_at: now,
+    })
+    .eq('id', executionId);
+  console.warn(`⏸️ [${executionId}] Paused on account-level error (${row?.id || accountRef || 'no account'}): ${error}`);
+}
 
 /** Release the in-flight dispatch budget slot if the job carries one. */
 async function releaseInflightSlot(data: any): Promise<void> {
@@ -532,6 +580,24 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
   let assignedEmailAccountId: string = (execution as any).assigned_email_account_id;
   let assignedLinkedInAccountId: string = (execution as any).assigned_linkedin_account_id;
 
+  // Executions must carry the internal uuid. autopilot-campaign wrote the Unipile
+  // account id instead, which made every lookup fail with "Account not found".
+  // Heal the reference once so caps, pause/resume and the health sweep all match.
+  for (const [col, ref] of [
+    ['assigned_linkedin_account_id', assignedLinkedInAccountId],
+    ['assigned_email_account_id', assignedEmailAccountId],
+  ] as const) {
+    if (ref && !isUuid(ref)) {
+      const row = await resolveAccountRow(ref);
+      if (row) {
+        if (col === 'assigned_linkedin_account_id') assignedLinkedInAccountId = row.id;
+        else assignedEmailAccountId = row.id;
+        await supabase.from('unipile_sequence_executions').update({ [col]: row.id }).eq('id', execution_id);
+        console.log(`🔧 [${execution_id}] ${col}: Unipile id ${ref} → account ${row.id}`);
+      }
+    }
+  }
+
   if (assignedEmailAccountId) {
     const { data: emailAccount } = await supabase
       .from('unipile_accounts')
@@ -570,6 +636,15 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
 
     if (linkedInAccountId && lead) {
       const connResult = await checkConnection({ account_id: linkedInAccountId, lead });
+
+      if (!connResult.connected && isAccountLevelError(connResult.error)) {
+        await pauseExecutionForAccountError({
+          executionId: execution_id, executionLog,
+          stepId: firstStep.id, stepType: firstStep.step_type,
+          accountRef: linkedInAccountId, error: connResult.error,
+        });
+        return;
+      }
 
       if (connResult.connected) {
         if (firstStep.step_type === 'conditional') {
@@ -684,20 +759,24 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
       ? (assignedEmailAccountId || currentStep.configuration?.account_id)
       : (assignedLinkedInAccountId || currentStep.configuration?.account_id);
 
-    if (sendAccountId) {
-      const { data: acctRow, error: acctErr } = await supabase
-        .from('unipile_accounts')
-        .select('id, account_id, status, provider')
-        .eq('id', sendAccountId)
-        .single();
-      if (acctErr) {
-        console.error(`❌ [${execution_id}] Account lookup failed for ${sendAccountId}:`, acctErr.message);
-      } else {
-        console.log(`🏦 [${execution_id}] Send account: internal=${sendAccountId} external=${acctRow?.account_id} status=${acctRow?.status} provider=${acctRow?.provider}`);
-      }
-    } else {
-      console.warn(`⚠️ [${execution_id}] No account ID for ${currentStep.step_type} step — will fail`);
+    // Pre-send health gate: never hand a send to an account that is missing or
+    // flagged. Pausing here costs no Unipile call and burns no lead.
+    const acctRow = sendAccountId ? await resolveAccountRow(sendAccountId, 'id, account_id, status, provider') : null;
+    if (!sendAccountId || !acctRow || acctRow.status !== 'active') {
+      const reason = !sendAccountId
+        ? `No sender account configured for ${currentStep.step_type}${currentStep.step_type === 'email' ? '' : ' (missing required LinkedIn account)'}`
+        : !acctRow
+          ? `Account not found: ${sendAccountId}`
+          : `Account ${acctRow.id} is not active (${acctRow.status})`;
+      console.warn(`⚠️ [${execution_id}] ${reason}`);
+      await pauseExecutionForAccountError({
+        executionId: execution_id, executionLog,
+        stepId: currentStep.id, stepType: currentStep.step_type,
+        accountRef: sendAccountId, error: reason,
+      });
+      return;
     }
+    console.log(`🏦 [${execution_id}] Send account: internal=${acctRow.id} external=${acctRow.account_id} status=${acctRow.status} provider=${acctRow.provider}`);
   }
 
   // 7. Idempotency guard: check execution_log (in-memory, survives step_results loss and cascade deletes)
@@ -1307,6 +1386,11 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
 
         if (conditionType === 'already_connected' && accountId && lead) {
           const connResult = await checkConnection({ account_id: accountId, lead });
+          if (!connResult.connected && isAccountLevelError(connResult.error)) {
+            // Don't take the "no" branch on a dead sender; 11a pauses the execution.
+            stepError = connResult.error;
+            break;
+          }
           conditionMet = connResult.connected;
           chatId = connResult.chat_id;
         } else if (conditionType === 'check_connection' && accountId) {
@@ -1325,11 +1409,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
             if (!linkedinProfileId) {
               relationError = 'No LinkedIn URL found for contact';
             } else {
-              const { data: accountRow } = await supabase
-                .from('unipile_accounts')
-                .select('provider_account_id, account_id, status')
-                .eq('id', accountId)
-                .single();
+              const accountRow = await resolveAccountRow(accountId, 'provider_account_id, account_id, status');
 
               if (!accountRow || accountRow.status !== 'active') {
                 relationError = `Account not found or not active: ${accountId}`;
@@ -1345,7 +1425,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
                 const data = await res.json().catch(() => null);
 
                 if (!res.ok) {
-                  relationError = data?.error || `Relation API failed: ${res.status}`;
+                  relationError = describeUnipileError(data, res.status, 'Relation API failed');
                 } else {
                   isContact = data?.is_contact === true;
                 }
@@ -1392,6 +1472,11 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
           } catch (err: any) {
             relationError = err.message || 'Unexpected error during check_connection';
             console.error(`❌ check_connection error for ${execution_id}:`, err);
+          }
+
+          if (relationError && isAccountLevelError(relationError)) {
+            stepError = relationError;
+            break;
           }
 
           conditionMet = isContact;
@@ -1520,6 +1605,32 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
   } catch (err: any) {
     stepError = err.message || 'Unexpected error during step execution';
     console.error(`❌ Step execution error for ${execution_id}:`, err);
+  }
+
+  // 11a. Account-level failure: pause, never complete. Must run before 11b,
+  // which treats any "profile fetch failed: 4xx" (incl. 401) as terminal.
+  if (stepError && isAccountLevelError(stepError)) {
+    if (preIncrementedAccountId) {
+      try {
+        await supabase.rpc('rollback_daily_limit_increment', {
+          p_account_id: preIncrementedAccountId,
+          p_action_type: preIncrementedMessageType,
+          p_date: new Date().toISOString().split('T')[0],
+        });
+      } catch (e: any) {
+        console.warn(`⚠️ Failed to rollback daily limit for ${preIncrementedAccountId}:`, e.message);
+      }
+    }
+    const isEmailStep = currentStep.step_type === 'email';
+    await pauseExecutionForAccountError({
+      executionId: execution_id, executionLog,
+      stepId: currentStep.id, stepType: currentStep.step_type,
+      accountRef: isEmailStep
+        ? (assignedEmailAccountId || currentStep.configuration?.account_id)
+        : (assignedLinkedInAccountId || currentStep.configuration?.account_id),
+      error: stepError,
+    });
+    return;
   }
 
   // 11b. Connection-status error short-circuit for LinkedIn steps

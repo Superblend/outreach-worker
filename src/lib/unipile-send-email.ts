@@ -1,6 +1,6 @@
-import { supabase } from '../supabase';
 import { config } from '../config';
 import { unipileFetch } from './unipile-fetch';
+import { resolveAccountRow, describeUnipileError } from './account-errors';
 import { normalizeAndReplace } from './variable-replace';
 import { applyOptOut, optOutUrl, resolveOptOutToken, type OptOutContext } from './email-optout';
 
@@ -29,13 +29,9 @@ export async function sendEmail(params: SendEmailParams): Promise<any> {
   const apiUrl = config.unipile.apiUrl;
 
   // Fetch real Unipile account_id and signature
-  const { data: accountRow, error: accountError } = await supabase
-    .from('unipile_accounts')
-    .select('account_id, status, email_signature')
-    .eq('id', account_id)
-    .single();
+  const accountRow = await resolveAccountRow(account_id, 'account_id, status, email_signature');
 
-  if (accountError || !accountRow) {
+  if (!accountRow) {
     return { success: false, error: `Account not found: ${account_id}` };
   }
 
@@ -110,7 +106,7 @@ export async function sendEmail(params: SendEmailParams): Promise<any> {
   const data = await res.json().catch(() => null);
 
   if (!res.ok) {
-    return { success: false, error: data?.error || data?.message || res.statusText };
+    return { success: false, error: describeUnipileError(data, res.status, 'Email send failed') };
   }
 
   return {

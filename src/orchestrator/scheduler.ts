@@ -28,6 +28,7 @@ import { getOrchestratorMode } from './mode-reader';
 import { countSlotsForDate, hasSlot, claimSlot, todayInSequenceTz } from './slot-manager';
 import { recordShadowDecision } from './shadow-logger';
 import { tryReserveDispatchSlot, releaseDispatchSlot } from './dispatch-budget';
+import { resolveAccountRow } from '../lib/account-errors';
 import type {
   OrchCohortLabel,
   OrchDecision,
@@ -151,6 +152,43 @@ async function accountAtCap(accountId: string, channel: CapChannel): Promise<boo
 
   capCache.set(cacheKey, { sent, max, expiresAt: now + CAP_CACHE_TTL_MS });
   return max > 0 && sent >= max;
+}
+
+/**
+ * Sender health gate. An account flagged disconnected/error (by the worker on
+ * an account-level failure, or by the health sweep's /users/me probe) gets no
+ * dispatches and no new first touches until it is active again. Fail-open: an
+ * unknown or unreadable account is left to the worker, whose pre-send gate
+ * pauses the execution instead of burning the lead.
+ */
+const ACCOUNT_HEALTH_TTL_MS = 30_000;
+const accountHealthCache = new Map<string, { usable: boolean; rowId: string | null; expiresAt: number }>();
+
+export async function accountUsable(ref: string): Promise<{ usable: boolean; rowId: string | null }> {
+  const now = Date.now();
+  const cached = accountHealthCache.get(ref);
+  if (cached && cached.expiresAt > now) return cached;
+  const row = await resolveAccountRow(ref, 'id, status');
+  const entry = {
+    usable: !row || row.status === 'active',
+    rowId: row?.id ?? null,
+    expiresAt: now + ACCOUNT_HEALTH_TTL_MS,
+  };
+  accountHealthCache.set(ref, entry);
+  return entry;
+}
+
+function channelAccountFor(exec: {
+  assigned_email_account_id: string | null;
+  assigned_linkedin_account_id: string | null;
+  unipile_sequence_steps?: any;
+}): string | null {
+  const rawStep = exec.unipile_sequence_steps;
+  const stepData = Array.isArray(rawStep) ? rawStep[0] : rawStep;
+  const stepType: string | null = stepData?.step_type ?? null;
+  if (stepType === 'email') return exec.assigned_email_account_id;
+  if (stepType && (stepType.startsWith('linkedin') || stepType === 'conditional')) return exec.assigned_linkedin_account_id;
+  return null;
 }
 
 /**
@@ -329,9 +367,29 @@ async function _handleWakeEventInner(event: OrchSequenceWakeEvent): Promise<void
   // candidates assigned to the same account without re-incrementing Redis
   // or emitting a log line per candidate. Cleared when this wake ends.
   const accountsAtCapThisWake = new Set<string>();
+  const unusableAccountsPaused = new Set<string>();
 
   for (const { exec, priority } of sorted) {
     const label = cohortLabelFromPriority(priority);
+
+    // Sender health gate (before any slot claim, so a dead account doesn't
+    // eat today's first-touch budget). Executions on a flagged account are
+    // paused once per wake; resume_executions_for_reconnected_account brings
+    // them back when the account is healthy.
+    if (mode === 'orchestrator') {
+      const acctRef = channelAccountFor(exec);
+      if (acctRef) {
+        const health = await accountUsable(acctRef);
+        if (!health.usable) {
+          if (health.rowId && !unusableAccountsPaused.has(health.rowId)) {
+            unusableAccountsPaused.add(health.rowId);
+            const { data: paused } = await supabase.rpc('pause_executions_for_disconnected_account', { _account_id: health.rowId });
+            console.warn(`[scheduler] sequence=${seq.id} account=${health.rowId} not active — paused ${paused ?? 0} execution(s), no dispatch`);
+          }
+          continue;
+        }
+      }
+    }
     // Subject of this execution: prefer contact_id (current model);
     // fall back to lead_id for legacy executions. If neither is set we
     // can't track slot ownership — skip safely.
@@ -746,7 +804,7 @@ async function pullNewLeadsForToday(
   // 1. Fetch first step of the sequence.
   const { data: firstStepData } = await supabase
     .from('unipile_sequence_steps')
-    .select('id')
+    .select('id, step_type')
     .eq('unipile_sequence_id', seq.id)
     .order('step_order', { ascending: true })
     .limit(1)
@@ -780,13 +838,43 @@ async function pullNewLeadsForToday(
   if (!newContacts || newContacts.length === 0) return;
 
   // 4. Resolve rotating accounts for assignment.
-  const [emailAccounts, linkedInAccounts] = await Promise.all([
+  const [allEmailAccounts, allLinkedInAccounts] = await Promise.all([
     fetchRotatingAccounts(seq.id, 'email'),
     fetchRotatingAccounts(seq.id, 'linkedin'),
   ]);
   const cfg = seq.configuration ?? {};
-  const fallbackEmail = cfg.selectedEmailAccountId ?? null;
-  const fallbackLinkedIn = cfg.selectedLinkedInAccountId ?? null;
+  const rawFallbackEmail = cfg.selectedEmailAccountId || null;
+  const rawFallbackLinkedIn = cfg.selectedLinkedInAccountId || null;
+
+  // Only assign healthy senders, and store the internal uuid (autopilot
+  // campaigns kept the Unipile id in configuration).
+  const usableRefs = async (refs: string[]): Promise<string[]> => {
+    const out: string[] = [];
+    for (const ref of refs) {
+      const h = await accountUsable(ref);
+      if (h.usable) out.push(h.rowId ?? ref);
+    }
+    return out;
+  };
+  const emailAccounts = await usableRefs(allEmailAccounts);
+  const linkedInAccounts = await usableRefs(allLinkedInAccounts);
+  const fallbackEmail = rawFallbackEmail ? (await usableRefs([rawFallbackEmail]))[0] ?? null : null;
+  const fallbackLinkedIn = rawFallbackLinkedIn ? (await usableRefs([rawFallbackLinkedIn]))[0] ?? null : null;
+
+  // Don't start new people when every sender for the first step is flagged:
+  // they would only be paused straight away and use up today's budget.
+  const firstStepType: string = (firstStepData as { step_type?: string }).step_type ?? '';
+  const firstIsEmail = firstStepType === 'email';
+  const firstIsLinkedIn = firstStepType.startsWith('linkedin') || firstStepType === 'conditional';
+  const hadEmail = allEmailAccounts.length > 0 || !!rawFallbackEmail;
+  const hadLinkedIn = allLinkedInAccounts.length > 0 || !!rawFallbackLinkedIn;
+  if (
+    (firstIsEmail && hadEmail && emailAccounts.length === 0 && !fallbackEmail) ||
+    (firstIsLinkedIn && hadLinkedIn && linkedInAccounts.length === 0 && !fallbackLinkedIn)
+  ) {
+    console.warn(`[pull] sequence=${seq.id} skipped: every ${firstIsEmail ? 'email' : 'LinkedIn'} sender needs reconnecting`);
+    return;
+  }
 
   // 5. Build execution rows. Match the shape produced by
   //    unipile-process-batch-queue so the worker's existing send path
