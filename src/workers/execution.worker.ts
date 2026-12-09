@@ -594,7 +594,8 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
   // LinkedIn account is gone again) the person moves on to the next step instead of
   // being paused or completed, so their emails keep going.
   const advanceSoft = async (step: any, reason: string, error?: string | null) => {
-    const nextId = await nextAfter(step.id);
+    // A branch that can't be checked takes its "no" side (a plain next would find two edges).
+    const nextId = step.step_type === 'conditional' ? await getNextStepId(step.id, 'no') : await nextAfter(step.id);
     const logEntry = { step_id: step.id, step_type: step.step_type, action: 'skipped', reason, ...(error ? { error } : {}), executed_at: new Date().toISOString() };
     if (!nextId) {
       await supabase.from('unipile_sequence_executions')
