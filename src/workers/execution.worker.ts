@@ -577,6 +577,51 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
   const steps = (allSteps || []) as any[];
   const firstStep = steps[0];
 
+  // Per-person route (unipile_sequence_executions.route_overrides = { from_step_id: to_step_id }).
+  // Layer writes it when it adds steps to a running campaign ("email first, LinkedIn later"):
+  // someone already past the insertion point does the new steps once and then returns to
+  // where they were, so they never get an earlier step again. Only a target that still
+  // exists in this sequence counts; otherwise the normal edge applies.
+  const routes = ((execution as any).route_overrides || {}) as Record<string, string>;
+  const nextAfter = async (stepId: string): Promise<string | null> => {
+    const to = routes[stepId];
+    if (to && steps.some((s: any) => s.id === to)) return to;
+    return getNextStepId(stepId);
+  };
+
+  // A step Layer added to an email campaign later (configuration.layer_soft) is a bonus:
+  // when it can't be done (no LinkedIn profile, already connected, invite pending, the
+  // LinkedIn account is gone again) the person moves on to the next step instead of
+  // being paused or completed, so their emails keep going.
+  const advanceSoft = async (step: any, reason: string, error?: string | null) => {
+    const nextId = await nextAfter(step.id);
+    const logEntry = { step_id: step.id, step_type: step.step_type, action: 'skipped', reason, ...(error ? { error } : {}), executed_at: new Date().toISOString() };
+    if (!nextId) {
+      await supabase.from('unipile_sequence_executions')
+        .update({ status: 'completed', execution_log: [...executionLog, logEntry], updated_at: new Date().toISOString() })
+        .eq('id', execution_id);
+      console.log(`✅ [${execution_id}] Optional ${step.step_type} skipped (${reason}), no next step: completed`);
+      return;
+    }
+    const nextStep = steps.find((s: any) => s.id === nextId);
+    let at: Date = new Date();
+    if (nextStep?.step_type === 'delay') {
+      const dv = nextStep.configuration?.delay_value || nextStep.delay_value || 1;
+      const du = nextStep.configuration?.delay_unit || nextStep.delay_unit || 'days';
+      const raw = new Date(Date.now() + calculateDelay(dv, du));
+      if (du === 'days' && sequence?.scheduled_start_time) {
+        const tz = sequence.timezone || 'UTC';
+        const [sH, sM] = sequence.scheduled_start_time.split(':').map(Number);
+        at = convertToUTC(raw.toLocaleDateString('en-CA', { timeZone: tz }), sH, sM, tz);
+      } else at = raw;
+    }
+    at = await enforceTimeWindow(at, sequence);
+    await supabase.from('unipile_sequence_executions')
+      .update({ current_step_id: nextId, next_execution_at: at.toISOString(), execution_log: [...executionLog, logEntry], updated_at: new Date().toISOString() })
+      .eq('id', execution_id);
+    console.log(`➡️ [${execution_id}] Optional ${step.step_type} skipped (${reason}), advanced to ${nextId}`);
+  };
+
   // 2. Account resolution
   let assignedEmailAccountId: string = (execution as any).assigned_email_account_id;
   let assignedLinkedInAccountId: string = (execution as any).assigned_linkedin_account_id;
@@ -771,6 +816,10 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
           ? `Account not found: ${sendAccountId}`
           : `Account ${acctRow.id} is not active (${acctRow.status})`;
       console.warn(`⚠️ [${execution_id}] ${reason}`);
+      if (currentStep.configuration?.layer_soft === true) {
+        await advanceSoft(currentStep, 'sender_unavailable', reason);
+        return;
+      }
       await pauseExecutionForAccountError({
         executionId: execution_id, executionLog,
         stepId: currentStep.id, stepType: currentStep.step_type,
@@ -788,7 +837,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
     );
     if (alreadySentInLog) {
       console.log(`⏭️ [${execution_id}] Idempotency guard: step ${currentStep.id} already completed per execution_log, advancing`);
-      const nextStepId = await getNextStepId(currentStep.id);
+      const nextStepId = await nextAfter(currentStep.id);
       if (nextStepId) {
         const nextExecAt = await enforceTimeWindow(new Date(), sequence);
         await supabase.from('unipile_sequence_executions')
@@ -823,7 +872,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
     if (existingResult) {
       const label = existingResult.status === 'skipped' ? 'skipped (phantom guard)' : 'succeeded';
       console.log(`⏭️ Duplicate: step ${currentStep.id} already ${label}, advancing`);
-      const nextStepId = await getNextStepId(currentStep.id);
+      const nextStepId = await nextAfter(currentStep.id);
       if (nextStepId) {
         const nextExecAt = await enforceTimeWindow(new Date(), sequence);
         await supabase.from('unipile_sequence_executions')
@@ -907,7 +956,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
       });
       await stepResultWriter.flush();
 
-      const skipNextStepId = await getNextStepId(currentStep.id);
+      const skipNextStepId = await nextAfter(currentStep.id);
       const skipLogEntry = {
         step_id: currentStep.id,
         step_type: 'email',
@@ -1045,7 +1094,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         if (result.success) executedAt = new Date().toISOString();
 
         if (result.success) {
-          nextStepId = await getNextStepId(currentStep.id);
+          nextStepId = await nextAfter(currentStep.id);
         } else {
           stepError = result.error || 'Unknown error';
           if (result.error?.toLowerCase().includes('already connected')) {
@@ -1155,7 +1204,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
           }
 
           // Advance per skip semantics — same logic as the normal success advance path.
-          const skipNextStepId = await getNextStepId(currentStep.id);
+          const skipNextStepId = await nextAfter(currentStep.id);
           const skipLogEntry = {
             step_id: currentStep.id,
             step_type: 'linkedin_message',
@@ -1208,7 +1257,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         if (result.success) {
           stepResult = result;
           executedAt = new Date().toISOString();
-          nextStepId = await getNextStepId(currentStep.id);
+          nextStepId = await nextAfter(currentStep.id);
         } else {
           stepError = result.error || 'Unknown error';
           if (result.error?.toLowerCase().includes('already connected') || result.error?.toLowerCase().includes('not connected')) {
@@ -1297,7 +1346,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         if (result.success) {
           stepResult = result;
           executedAt = new Date().toISOString();
-          nextStepId = await getNextStepId(currentStep.id);
+          nextStepId = await nextAfter(currentStep.id);
         } else {
           stepError = result.error || 'Unknown error';
           // 422 on a follow-up means threading data was rejected — pause so data can be corrected
@@ -1338,7 +1387,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
           executed_at: new Date().toISOString(),
         };
 
-        const delayNextStepId = await getNextStepId(currentStep.id);
+        const delayNextStepId = await nextAfter(currentStep.id);
 
         if (delayNextStepId) {
           const nextStep = steps.find((s: any) => s.id === delayNextStepId);
@@ -1548,7 +1597,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         const result = await visitProfile({ account_id: accountId, lead });
         stepResult = result;
         if (!result.success) stepError = result.error || 'Profile visit failed';
-        nextStepId = await getNextStepId(currentStep.id);
+        nextStepId = await nextAfter(currentStep.id);
         break;
       }
 
@@ -1566,7 +1615,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         });
         stepResult = result;
         if (!result.success) stepError = result.error || 'Voice note failed';
-        nextStepId = await getNextStepId(currentStep.id);
+        nextStepId = await nextAfter(currentStep.id);
         break;
       }
 
@@ -1584,7 +1633,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
 
         stepResult = result;
         if (!result.success) stepError = result.error || 'Engage post failed';
-        nextStepId = await getNextStepId(currentStep.id);
+        nextStepId = await nextAfter(currentStep.id);
         break;
       }
 
@@ -1595,18 +1644,50 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         });
         stepResult = efResult;
         if (efError) stepError = efError.message || 'Endorse failed';
-        nextStepId = await getNextStepId(currentStep.id);
+        nextStepId = await nextAfter(currentStep.id);
         break;
       }
 
       default:
         console.warn(`Unknown step type: ${currentStep.step_type}`);
-        nextStepId = await getNextStepId(currentStep.id);
+        nextStepId = await nextAfter(currentStep.id);
         break;
     }
   } catch (err: any) {
     stepError = err.message || 'Unexpected error during step execution';
     console.error(`❌ Step execution error for ${execution_id}:`, err);
+  }
+
+  // 11-soft. An optional step Layer added later failed: record it and move on (never pause or
+  // complete the person for it; their emails keep going).
+  if (stepError && currentStep.configuration?.layer_soft === true) {
+    if (preIncrementedAccountId) {
+      try {
+        await supabase.rpc('rollback_daily_limit_increment', {
+          p_account_id: preIncrementedAccountId,
+          p_action_type: preIncrementedMessageType,
+          p_date: new Date().toISOString().split('T')[0],
+        });
+      } catch (e: any) {
+        console.warn(`⚠️ Failed to rollback daily limit for ${preIncrementedAccountId}:`, e.message);
+      }
+    }
+    await stepResultWriter.add({
+      execution_id,
+      step_id: currentStep.id,
+      lead_id: (execution as any).lead_id,
+      contact_id: (execution as any).contact_id,
+      step_type: currentStep.step_type,
+      status: 'skipped',
+      error_message: stepError,
+      unipile_message_id: null,
+      unipile_chat_id: null,
+      executed_at: new Date().toISOString(),
+      response_data: { optional_step: true, original_error: stepError },
+    });
+    await stepResultWriter.flush();
+    await advanceSoft(currentStep, isConnectionStatusError(stepError) ? getConnectionStatusReason(stepError) : 'step_failed', stepError);
+    return;
   }
 
   // 11a. Account-level failure: pause, never complete. Must run before 11b,
