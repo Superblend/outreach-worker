@@ -13,6 +13,7 @@ import { checkConnection } from '../lib/unipile-check-connection';
 import { unipileFetch } from '../lib/unipile-fetch';
 import { engagePost } from '../lib/unipile-engage-post';
 import { BatchWriter } from '../lib/batch-db';
+import { resolveStepContent, invitationNote } from '../lib/ab-variants';
 import { isPhantomMessageResult, isLinkedInMessageFollowUp } from '../lib/linkedin-helpers';
 import { releaseDispatchSlot } from '../orchestrator/dispatch-budget';
 import {
@@ -715,21 +716,22 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
 
   console.log(`🔄 [${execution_id}] Step: ${currentStep.step_type} (${currentStep.id})`);
 
-  // Per-person message: the founder (or Layer, approved by the founder) rewrote this
-  // step for this one person, usually after a signal such as a website visit. It
-  // replaces the step text for this execution only; {{variables}} still get filled.
-  const override = (execution as any).step_overrides?.[currentStep.id];
-  if (override && typeof override.text === 'string' && override.text.trim()) {
-    const text = override.text;
-    currentStep.configuration = {
-      ...(currentStep.configuration || {}),
-      ...(currentStep.step_type === 'email'
-        ? { body: text, ...(typeof override.subject === 'string' && override.subject.trim() ? { subject: override.subject } : {}) }
-        : currentStep.step_type === 'linkedin_invitation'
-          ? { invitation_message: text, message: text }
-          : { message_body: text, message: text }),
-    };
-    console.log(`✏️ [${execution_id}] Using the per-person message for step ${currentStep.id} (by ${override.by || 'founder'})`);
+  // Words for this step. Per-person message (step_overrides: the founder, or Layer
+  // approved by the founder, rewrote this step for this one person) beats an A/B
+  // version (configuration.variants), which beats the base template. {{variables}}
+  // still get filled. See lib/ab-variants.ts.
+  const content = resolveStepContent({
+    stepType: currentStep.step_type,
+    configuration: currentStep.configuration,
+    executionId: execution_id,
+    override: (execution as any).step_overrides?.[currentStep.id],
+  });
+  currentStep.configuration = content.configuration;
+  const abVariant = content.abVariant;
+  if (content.usedOverride) {
+    console.log(`✏️ [${execution_id}] Using the per-person message for step ${currentStep.id} (by ${content.overrideBy || 'founder'})`);
+  } else if (abVariant) {
+    console.log(`🧪 [${execution_id}] A/B variant ${abVariant} for step ${currentStep.id}`);
   }
 
   // Auto-resolve missing LinkedIn account for LinkedIn steps
@@ -1035,7 +1037,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         const result = await sendLinkedInInvitation({
           account_id: accountId,
           lead,
-          message: cfg.message_body || cfg.message || '',
+          message: invitationNote(cfg),
         });
 
         // Always capture result so webhook fields are persisted even on failure
@@ -1708,6 +1710,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
       subject: stepResult.subject,
       is_follow_up: !!stepResult.was_reply,
       reply_to: stepResult.in_reply_to_message_id,
+      ...(abVariant ? { ab_variant: abVariant } : {}),
     };
   }
 
@@ -1721,6 +1724,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
       resolved_profile_url: stepResult?.resolved_profile_url || null,
       sent_from_unipile_account: stepResult?.sent_from_unipile_account || null,
       personalized_message: stepResult?.personalized_message || null,
+      ...(abVariant ? { ab_variant: abVariant } : {}),
       ...(stepError ? { error: stepError } : {}),
     };
   }
@@ -1746,8 +1750,9 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
       provider_id: stepResult.provider_id || null,
       public_identifier: stepResult.public_identifier || null,
       personalized_message: stepResult.personalized_message || null,
+      ...(abVariant ? { ab_variant: abVariant } : {}),
       ...(stepError ? { error: stepError } : {}),
-    } : { error: stepError || null };
+    } : { error: stepError || null, ...(abVariant ? { ab_variant: abVariant } : {}) };
   }
 
   await stepResultWriter.add(resultRecord);
@@ -1792,6 +1797,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         subject: stepResult.subject || null,
         provider_id: stepResult.provider_id || null,
         automated: true,
+        ...(abVariant ? { ab_variant: abVariant } : {}),
       },
     });
   }
