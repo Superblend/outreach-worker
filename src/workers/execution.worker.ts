@@ -1063,17 +1063,19 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
   }
 
   // 10b. Address quality gate (deliverability, 2026-12-13).
-  // Only the FIRST email of a thread is gated; a follow-up goes to an address
-  // that already took the first one. Hard bounces are suppressed workspace-wide
-  // by the deliverability monitor through campaign_exclusion_rules, which
-  // stops the execution itself; this gate handles the address verdict.
+  // An address known to be invalid (a hard bounce, or the verifier said so) is
+  // never mailed again, follow-ups included; the deliverability monitor also
+  // adds a workspace-wide exclusion rule so the person is never enrolled
+  // again. LinkedIn steps of a running execution keep going. Everything else
+  // (verified / risky / not checked yet) only gates the FIRST email of a
+  // thread: a follow-up goes to an address that already took the first one.
   if (currentStep.step_type === 'email') {
     const priorEmailSent = executionLog.some((e: any) => e.step_type === 'email' && e.action === 'completed');
-    if (!priorEmailSent) {
+    {
       const policy = resolveAddressPolicy(sequence?.configuration);
       const emailAddr = String(lead?.email || '').trim().toLowerCase();
       let rawStatus: string | null = null;
-      if (policy !== 'any' && sequence?.client_id && emailAddr) {
+      if (sequence?.client_id && emailAddr) {
         const { data: check } = await (supabase
           .from('email_address_checks')
           .select('status')
@@ -1085,7 +1087,9 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
       if (!rawStatus) rawStatus = lead?.email_confidence ?? null;
       const status = normalizeAddressStatus(rawStatus);
       const waitingSince = Date.parse((execution as any).started_at || (execution as any).created_at || '') || Date.now();
-      const decision = decideAddress({ status, policy, waitingSinceMs: waitingSince });
+      const decision = priorEmailSent
+        ? (status === 'invalid' ? { action: 'skip' as const, reason: 'invalid_address' } : { action: 'send' as const, risky: false })
+        : decideAddress({ status, policy, waitingSinceMs: waitingSince });
 
       if (decision.action === 'defer') {
         const at = await enforceTimeWindow(new Date(decision.untilMs), sequence);
