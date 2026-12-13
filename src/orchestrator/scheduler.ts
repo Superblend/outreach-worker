@@ -164,17 +164,21 @@ async function accountAtCap(accountId: string, channel: CapChannel): Promise<boo
 const ACCOUNT_HEALTH_TTL_MS = 30_000;
 const accountHealthCache = new Map<string, { usable: boolean; rowId: string | null; expiresAt: number }>();
 
-export async function accountUsable(ref: string): Promise<{ usable: boolean; rowId: string | null }> {
+export async function accountUsable(ref: string, forNewLeads = false): Promise<{ usable: boolean; rowId: string | null }> {
+  // forNewLeads: a resting mailbox (rotation_state 'warming', set by rotation
+  // or by the deliverability monitor's auto-protection) keeps sending
+  // follow-ups on threads it started, but must not get new people.
   const now = Date.now();
-  const cached = accountHealthCache.get(ref);
+  const cacheKey = forNewLeads ? `new:${ref}` : ref;
+  const cached = accountHealthCache.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached;
-  const row = await resolveAccountRow(ref, 'id, status');
+  const row = await resolveAccountRow(ref, forNewLeads ? 'id, status, rotation_state' : 'id, status');
   const entry = {
-    usable: !row || row.status === 'active',
+    usable: !row || (row.status === 'active' && !(forNewLeads && (row as any).rotation_state === 'warming')),
     rowId: row?.id ?? null,
     expiresAt: now + ACCOUNT_HEALTH_TTL_MS,
   };
-  accountHealthCache.set(ref, entry);
+  accountHealthCache.set(cacheKey, entry);
   return entry;
 }
 
@@ -851,7 +855,7 @@ async function pullNewLeadsForToday(
   const usableRefs = async (refs: string[]): Promise<string[]> => {
     const out: string[] = [];
     for (const ref of refs) {
-      const h = await accountUsable(ref);
+      const h = await accountUsable(ref, true);
       if (h.usable) out.push(h.rowId ?? ref);
     }
     return out;

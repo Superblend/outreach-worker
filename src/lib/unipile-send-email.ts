@@ -3,6 +3,13 @@ import { unipileFetch } from './unipile-fetch';
 import { resolveAccountRow, describeUnipileError } from './account-errors';
 import { normalizeAndReplace } from './variable-replace';
 import { applyOptOut, optOutUrl, resolveOptOutToken, type OptOutContext } from './email-optout';
+import {
+  chooseBodyFormat,
+  renderEmailBody,
+  sanitizeSubject,
+  SIGNATURE_TOKEN,
+  type EmailTracking,
+} from './email-deliverability';
 
 interface SendEmailParams {
   account_id: string;
@@ -14,14 +21,8 @@ interface SendEmailParams {
   original_subject?: string;
   /** Set when the campaign has the unsubscribe link switched on. */
   opt_out?: OptOutContext;
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/\n/g, '<br>');
+  /** Per-campaign tracking (configuration.email_tracking). Omitted = both OFF. */
+  tracking?: EmailTracking;
 }
 
 export async function sendEmail(params: SendEmailParams): Promise<any> {
@@ -42,18 +43,20 @@ export async function sendEmail(params: SendEmailParams): Promise<any> {
   const unipileAccountId = accountRow.account_id;
   const signature = accountRow.email_signature || '';
 
-  // Replace template variables
-  let subject = normalizeAndReplace(params.subject, lead);
-  let body = normalizeAndReplace(params.body, lead, signature);
+  // Replace template variables. The signature goes in as a token so it can be
+  // rendered for the chosen format (an HTML signature in a plain-text email
+  // would show its tags).
+  let subject = sanitizeSubject(normalizeAndReplace(params.subject, lead));
+  const bodyWithToken = normalizeAndReplace(params.body, lead, SIGNATURE_TOKEN);
 
   // Determine if this is a reply
   const isReply = !!in_reply_to_message_id;
   let replySubject: string | undefined;
 
   if (isReply) {
-    // Compute reply subject
-    const baseSubject = original_subject || subject;
-    replySubject = baseSubject.startsWith('Re:') ? baseSubject : `Re: ${baseSubject}`;
+    // Compute reply subject. Unipile accepts the exact same subject or a Re: prefix.
+    const baseSubject = sanitizeSubject(original_subject || subject);
+    replySubject = /^re\s?:/i.test(baseSubject) ? baseSubject : `Re: ${baseSubject}`;
     subject = replySubject;
   } else {
     if (!subject.trim()) {
@@ -61,17 +64,16 @@ export async function sendEmail(params: SendEmailParams): Promise<any> {
     }
   }
 
-  // Convert plain text to HTML if not already HTML
-  let htmlBody = body;
-  if (!use_html) {
-    htmlBody = escapeHtml(body);
-  }
+  const tracking: EmailTracking = params.tracking ?? { opens: false, links: false };
+  const optOutOn = !!(params.opt_out?.enabled && lead?.email);
+  const format = chooseBodyFormat({ body: bodyWithToken, signature, useHtml: !!use_html, optOut: optOutOn, tracking });
+  let htmlBody = renderEmailBody(bodyWithToken, signature, format, !!use_html);
 
-  // Unsubscribe link, if the campaign asked for one. Deliberately after the
-  // escape step, otherwise the anchor would be escaped into visible markup.
+  // Unsubscribe link, if the campaign asked for one (forces HTML above). After
+  // rendering, otherwise the anchor would be escaped into visible markup.
   // Every failure path here leaves the email unchanged rather than blocking it:
   // a missing footer is recoverable, a campaign that stops sending is not.
-  if (params.opt_out?.enabled && lead?.email) {
+  if (optOutOn && params.opt_out) {
     const token = await resolveOptOutToken(params.opt_out, lead.email);
     if (token) {
       htmlBody = applyOptOut(htmlBody, optOutUrl(token), params.opt_out.text);
@@ -80,15 +82,21 @@ export async function sendEmail(params: SendEmailParams): Promise<any> {
     }
   }
 
-  // Build email payload
+  // Build email payload. tracking_options is always sent explicitly so the
+  // account/provider default can never switch tracking on behind our back.
   const payload: any = {
     account_id: unipileAccountId,
     subject,
     body: htmlBody,
-    to: [{ display_name: `${lead.first_name || ''} ${lead.last_name || ''}`.trim(), identifier: lead.email }],
-    body_type: 'HTML',
-    tracking_options: { opens: true, links: true },
+    to: [{ display_name: `${lead.first_name || ''} ${lead.last_name || ''}`.trim(), identifier: String(lead.email).trim() }],
+    tracking_options: { opens: tracking.opens, links: tracking.links },
   };
+  if (format === 'html') {
+    payload.body_type = 'HTML';
+  } else {
+    // Documented by Unipile for Google, Microsoft and IMAP: sends a text/plain part.
+    payload.custom_headers = [{ name: 'Content-Type', value: 'text/plain; charset=utf-8' }];
+  }
 
   if (isReply && in_reply_to_message_id) {
     payload.reply_to = in_reply_to_message_id;
@@ -97,7 +105,7 @@ export async function sendEmail(params: SendEmailParams): Promise<any> {
   const res = await unipileFetch(`${apiUrl}/api/v1/emails`, {
     method: 'POST',
     headers: {
-      'Content-Type': 'application/json',
+      'Content-Type': 'application/json; charset=utf-8',
       'X-API-KEY': config.unipile.apiKey,
     },
     body: JSON.stringify(payload),
@@ -115,6 +123,8 @@ export async function sendEmail(params: SendEmailParams): Promise<any> {
     tracking_id: data?.tracking_id || data?.object?.id || data?.id,
     subject,
     body: htmlBody,
+    body_format: format,
+    tracking,
     was_reply: isReply,
   };
 }

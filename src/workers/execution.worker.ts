@@ -6,6 +6,13 @@ import { supabase, invokeEdgeFunction } from '../supabase';
 import { localMinutesOfDay, localDateString, localWeekday, isWithinActiveWindow, nextValidSendUtc } from '../lib/time-utils';
 import { config } from '../config';
 import { sendEmail } from '../lib/unipile-send-email';
+import {
+  decideAddress,
+  normalizeAddressStatus,
+  resolveAddressPolicy,
+  resolveTracking,
+  RISKY_DAILY_SHARE,
+} from '../lib/email-deliverability';
 import { sendLinkedInInvitation } from '../lib/unipile-send-linkedin-invitation';
 import { sendLinkedInMessage } from '../lib/unipile-send-linkedin-message';
 import { visitProfile } from '../lib/unipile-visit-profile';
@@ -200,36 +207,85 @@ async function acquireLinkedInSlot(accountId: string, stepType: string): Promise
   return waitMs;
 }
 
-const EMAIL_PACING_MIN_MS = 2_000;
-const EMAIL_PACING_MAX_MS = 3_000;
-const EMAIL_PACING_TTL_S = 120;
+// Email pacing per mailbox (deliverability, 2026-12-13). A person sending
+// by hand leaves minutes between emails, never seconds, so each mailbox waits
+// a random 3-9 minutes between sends and never sends more than
+// EMAIL_MAX_PER_HOUR in one clock hour. With a typical 8-hour window that is
+// room for ~80 a day, above the 50/day ceiling, so the gap spreads the day's
+// sends over the window instead of firing them in one burst at the start.
+// The daily cap (check_and_increment_daily_limit) and the warmup ramp are
+// unchanged and still the source of truth for the day total.
+const EMAIL_PACING_MIN_MS = Number(process.env.EMAIL_PACING_MIN_MS ?? 180_000);
+const EMAIL_PACING_MAX_MS = Number(process.env.EMAIL_PACING_MAX_MS ?? 540_000);
+const EMAIL_MAX_PER_HOUR = Number(process.env.EMAIL_MAX_PER_HOUR ?? 10);
 
+// KEYS[1] = last-send key, KEYS[2] = this hour's counter.
+// ARGV: now, gap (ms), hourly cap, ms until the hour ends.
+// Returns 0 when the slot is taken, otherwise ms to wait.
 const EMAIL_PACING_LUA = `
-local key = KEYS[1]
 local now = tonumber(ARGV[1])
 local gap = tonumber(ARGV[2])
-local last = tonumber(redis.call('GET', key) or '0')
-local elapsed = now - last
-if elapsed >= gap then
-  redis.call('SET', key, tostring(now), 'EX', math.ceil(gap / 1000))
-  return 0
-else
-  return redis.call('PTTL', key)
+local cap = tonumber(ARGV[3])
+local hourLeft = tonumber(ARGV[4])
+local count = tonumber(redis.call('GET', KEYS[2]) or '0')
+if count >= cap then
+  return hourLeft + 1000
 end
+local last = redis.call('GET', KEYS[1])
+if last then
+  local gapWas = tonumber(redis.call('HGET', KEYS[1] .. ':g', 'gap') or '0')
+  local elapsed = now - tonumber(last)
+  if elapsed < gapWas then
+    return gapWas - elapsed
+  end
+end
+redis.call('SET', KEYS[1], tostring(now), 'PX', gap * 2)
+redis.call('HSET', KEYS[1] .. ':g', 'gap', tostring(gap))
+redis.call('PEXPIRE', KEYS[1] .. ':g', gap * 2)
+redis.call('INCR', KEYS[2])
+redis.call('EXPIRE', KEYS[2], 7200)
+return 0
 `;
 
-async function acquireEmailSlot(accountId: string): Promise<number> {
-  // Phase 4: pacing keyed by account (the unit that deliverability cares
-  // about), not by client. Previously this was keyed by client_id, which
-  // throttled all of a client's mailboxes together — a client with 5
-  // accounts had the same effective rate as one with 1. Per-account
-  // keying lets each mailbox have its own rate.
-  const key = `pacing:email:acct:${accountId}`;
-  const now = Date.now();
+function emailPacingKeys(accountId: string, now = new Date()) {
+  const hour = now.toISOString().slice(0, 13); // UTC hour bucket
+  return { last: `pacing:email:acct:${accountId}`, hour: `pacing:email:hour:${accountId}:${hour}` };
+}
+
+async function acquireEmailSlot(accountId: string, now: Date): Promise<number> {
+  // Keyed by mailbox (the unit deliverability cares about). The gap is drawn
+  // when a send is allowed and stored with it, so the NEXT send waits for the
+  // gap the previous one chose (a fresh random draw on every check would let
+  // a lucky short draw through early).
+  const { last, hour } = emailPacingKeys(accountId, now);
   const gap = Math.round(EMAIL_PACING_MIN_MS + Math.random() * (EMAIL_PACING_MAX_MS - EMAIL_PACING_MIN_MS));
-  const waitMs = await connection.eval(EMAIL_PACING_LUA, 1, key, String(now), String(gap), String(EMAIL_PACING_TTL_S)) as number;
+  const hourLeft = 3_600_000 - (now.getTime() % 3_600_000);
+  const waitMs = await connection.eval(
+    EMAIL_PACING_LUA, 2, last, hour,
+    String(now.getTime()), String(gap), String(EMAIL_MAX_PER_HOUR), String(hourLeft),
+  ) as number;
   return waitMs;
 }
+
+/**
+ * Give the slot back when the job did not actually send (skipped address,
+ * deferred, daily cap, outside window). Otherwise every non-send would cost
+ * the mailbox a 3-9 minute gap.
+ */
+async function releaseEmailSlot(accountId: string, acquiredAt: Date): Promise<void> {
+  try {
+    const { last, hour } = emailPacingKeys(accountId, acquiredAt);
+    const cur = await connection.get(last);
+    if (cur === String(acquiredAt.getTime())) await connection.del(last, `${last}:g`);
+    const n = Number(await connection.decr(hour));
+    if (n < 0) await connection.set(hour, '0', 'EX', 7200);
+  } catch (e: any) {
+    console.warn(`[email-pacing] release failed for ${accountId}:`, e?.message || e);
+  }
+}
+
+/** Executions whose email step actually reached Unipile in this process (send attempted). */
+const emailSendAttempted = new Set<string>();
 
 function calculateDelay(value: number, unit: string): number {
   switch (unit) {
@@ -1006,6 +1062,98 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
     }
   }
 
+  // 10b. Address quality gate (deliverability, 2026-12-13).
+  // Only the FIRST email of a thread is gated; a follow-up goes to an address
+  // that already took the first one. Hard bounces are suppressed workspace-wide
+  // by the deliverability monitor through campaign_exclusion_rules, which
+  // stops the execution itself; this gate handles the address verdict.
+  if (currentStep.step_type === 'email') {
+    const priorEmailSent = executionLog.some((e: any) => e.step_type === 'email' && e.action === 'completed');
+    if (!priorEmailSent) {
+      const policy = resolveAddressPolicy(sequence?.configuration);
+      const emailAddr = String(lead?.email || '').trim().toLowerCase();
+      let rawStatus: string | null = null;
+      if (policy !== 'any' && sequence?.client_id && emailAddr) {
+        const { data: check } = await (supabase
+          .from('email_address_checks')
+          .select('status')
+          .eq('client_id', sequence.client_id)
+          .eq('email', emailAddr)
+          .limit(1) as any).maybeSingle();
+        rawStatus = check?.status ?? null;
+      }
+      if (!rawStatus) rawStatus = lead?.email_confidence ?? null;
+      const status = normalizeAddressStatus(rawStatus);
+      const waitingSince = Date.parse((execution as any).started_at || (execution as any).created_at || '') || Date.now();
+      const decision = decideAddress({ status, policy, waitingSinceMs: waitingSince });
+
+      if (decision.action === 'defer') {
+        const at = await enforceTimeWindow(new Date(decision.untilMs), sequence);
+        await supabase.from('unipile_sequence_executions')
+          .update({ next_execution_at: at.toISOString(), updated_at: new Date().toISOString() })
+          .eq('id', execution_id);
+        console.log(`🔎 [${execution_id}] Address ${emailAddr} not checked yet, waiting for the background check until ${at.toISOString()}`);
+        return;
+      }
+
+      if (decision.action === 'send' && decision.risky) {
+        // Risky addresses only get a small share of a mailbox's day.
+        const acct = assignedEmailAccountId || currentStep.configuration?.account_id;
+        const cap = Math.max(1, Math.floor(50 * RISKY_DAILY_SHARE));
+        const key = `deliv:risky:${acct}:${new Date().toISOString().slice(0, 10)}`;
+        const used = Number(await connection.incr(key));
+        if (used === 1) await connection.expire(key, 36 * 3600);
+        if (used > cap) {
+          await connection.decr(key);
+          const at = await enforceTimeWindow(new Date(Date.now() + 3 * 3600_000), sequence);
+          await supabase.from('unipile_sequence_executions')
+            .update({ next_execution_at: at.toISOString(), updated_at: new Date().toISOString() })
+            .eq('id', execution_id);
+          console.log(`🟡 [${execution_id}] Risky-address share for ${acct} used (${cap}/day), moved to ${at.toISOString()}`);
+          return;
+        }
+      }
+
+      if (decision.action === 'skip') {
+        const label = decision.reason === 'invalid_address' ? 'Address is invalid'
+          : decision.reason === 'risky_address' ? 'Address is risky (catch-all/unverified); campaign only sends to verified addresses'
+          : 'Address could not be verified; campaign only sends to verified addresses';
+        console.log(`⏭️ [${execution_id}] ${label}: ${emailAddr}, skipping email step`);
+        await stepResultWriter.add({
+          execution_id,
+          step_id: currentStep.id,
+          lead_id: (execution as any).lead_id,
+          contact_id: (execution as any).contact_id,
+          step_type: 'email',
+          status: 'skipped',
+          error_message: label,
+        });
+        await stepResultWriter.flush();
+        // A later email step meets the same gate (still no email sent), so the
+        // whole email track is skipped step by step; LinkedIn steps still run.
+        const nextId = await nextAfter(currentStep.id);
+        const logEntry = {
+          step_id: currentStep.id,
+          step_type: 'email',
+          action: 'skipped',
+          executed_at: new Date().toISOString(),
+          result: { reason: decision.reason },
+        };
+        if (nextId) {
+          const at = await enforceTimeWindow(new Date(), sequence);
+          await supabase.from('unipile_sequence_executions')
+            .update({ current_step_id: nextId, next_execution_at: at.toISOString(), execution_log: [...executionLog, logEntry], updated_at: new Date().toISOString() })
+            .eq('id', execution_id);
+        } else {
+          await supabase.from('unipile_sequence_executions')
+            .update({ status: 'completed', completed_reason: decision.reason, execution_log: [...executionLog, logEntry], updated_at: new Date().toISOString() })
+            .eq('id', execution_id);
+        }
+        return;
+      }
+    }
+  }
+
   // 11. Daily limit check
   let preIncrementedAccountId: string | null = null;
   let preIncrementedMessageType: string | null = null;
@@ -1277,7 +1425,16 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         let inReplyToMessageId: string | undefined;
         let originalSubject: string | undefined;
 
-        if (cfg.is_follow_up) {
+        // Same-thread follow-up. The Studio editor treats every email after the
+        // first as "reply in the same thread" unless it is explicitly switched
+        // off (is_follow_up !== false), so an unset flag must thread too. A
+        // follow-up only threads when an earlier email of this execution
+        // actually went out; otherwise it goes as a new email.
+        const firstEmailStepId = steps
+          .filter((s: any) => s.step_type === 'email')
+          .sort((a: any, b: any) => (a.step_order ?? 0) - (b.step_order ?? 0))[0]?.id;
+        const wantsThread = cfg.is_follow_up === true || (cfg.is_follow_up !== false && currentStep.id !== firstEmailStepId);
+        if (wantsThread) {
           const { data: firstEmailResult } = await (supabase
             .from('unipile_step_results')
             .select('response_data')
@@ -1293,7 +1450,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
             originalSubject = firstEmailResult.response_data.subject;
           }
           // If no previous email found, send as new (not a reply)
-          console.log(`📧 [${execution_id}] step=${currentStep.id} is_follow_up=true previous_found=${!!firstEmailResult} in_reply_to=${inReplyToMessageId || 'none'} original_subject="${originalSubject || 'none'}" final_subject="${cfg.subject || ''}"`);
+          console.log(`📧 [${execution_id}] step=${currentStep.id} is_follow_up=${cfg.is_follow_up ?? 'unset'} previous_found=${!!firstEmailResult} in_reply_to=${inReplyToMessageId || 'none'} original_subject="${originalSubject || 'none'}" final_subject="${cfg.subject || ''}"`);
         }
 
         // Follow-up with no threading data and no subject: legacy campaign migrated from edge
@@ -1333,6 +1490,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
               }
             : undefined;
 
+        emailSendAttempted.add(execution_id);
         const result = await sendEmail({
           account_id: accountId,
           lead,
@@ -1342,6 +1500,8 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
           in_reply_to_message_id: inReplyToMessageId,
           original_subject: originalSubject,
           opt_out: optOut,
+          // Tracking is off unless this campaign switched it on (deliverability).
+          tracking: resolveTracking(sequence?.configuration),
         });
 
         if (result.success) {
@@ -1351,7 +1511,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         } else {
           stepError = result.error || 'Unknown error';
           // 422 on a follow-up means threading data was rejected — pause so data can be corrected
-          if (cfg.is_follow_up && (stepError.includes('422') || stepError.includes('Unprocessable'))) {
+          if (inReplyToMessageId && (stepError.includes('422') || stepError.includes('Unprocessable'))) {
             stepError = `follow_up_threading_rejected: ${stepError}`;
           }
         }
@@ -2215,8 +2375,10 @@ export function createAccountWorker(
       // or per-(account, sequence)). Multiple workers for the same
       // account share the same Redis pacing key, so they take turns
       // automatically via the atomic Lua acquire script.
+      let emailSlotAt: Date | null = null;
       if (channel === 'email' && stepType === 'email') {
-        const waitMs = await acquireEmailSlot(entityId);
+        emailSlotAt = new Date();
+        const waitMs = await acquireEmailSlot(entityId, emailSlotAt);
         if (waitMs > 0) {
           const newJobId = stepId
             ? `exec-${execution_id}-${stepId}-${WORKER_SESSION_ID}-pacing`
@@ -2237,12 +2399,21 @@ export function createAccountWorker(
           await worker.rateLimit(requeueDelay);
           throw Worker.RateLimitError();
         }
-        console.log(`✅ [email-pacing] exec=${execution_id} client=${entityId} slot acquired`);
+        console.log(`✅ [email-pacing] exec=${execution_id} account=${entityId} slot acquired`);
       }
+
+      // The pacing slot only counts when an email really went to Unipile.
+      const settleEmailSlot = async () => {
+        if (emailSlotAt && !emailSendAttempted.has(execution_id)) await releaseEmailSlot(entityId, emailSlotAt);
+        emailSendAttempted.delete(execution_id);
+        emailSlotAt = null;
+      };
 
       try {
         await executeStep(execution_id, stepResultWriter, job);
+        await settleEmailSlot();
       } catch (err: any) {
+        await settleEmailSlot();
         console.error(`❌ [queue=${queueName} job=${job.id}] Fatal error for ${execution_id}:`, err.message);
 
         const { data: exec, error: fetchErr } = await supabase
