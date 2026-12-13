@@ -106,6 +106,17 @@ async function main() {
   // the 24h TTL). Clearing on boot keeps the cap aligned with reality;
   // genuine in-flight jobs that complete during the recovery window
   // call releaseDispatchSlot, which is a clamped DECR — safe.
+  //
+  // The HTTP server (and /health) starts FIRST. The counter sweep scans the
+  // whole Redis keyspace; on a busy Redis that takes longer than Railway's
+  // 30s healthcheck window, so every deploy was killed before it listened
+  // (staging: all deploys FAILED since 2026-12-08, the July build kept running).
+  const port = config.port;
+  app.listen(port, () => {
+    console.log(`✅ Orchestrator HTTP on port ${port}`);
+    console.log(`   Health: http://localhost:${port}/health`);
+  });
+
   try {
     const cleared = await clearAllInflightCounters();
     if (cleared > 0) {
@@ -116,7 +127,8 @@ async function main() {
   }
 
   // Subscribers wired into the same handler. Realtime is primary; poll
-  // fallback is recovery. Both call handleWakeEvent.
+  // fallback is recovery. Both call handleWakeEvent. They start after the
+  // sweep, so no dispatch reserves a slot that the sweep then wipes.
   startRealtimeSubscriber(handleWakeEvent);
   startPollFallback(handleWakeEvent);
 
@@ -125,13 +137,7 @@ async function main() {
   // freezes a sequence at the cap" failure mode that the 24h TTL alone
   // is too slow to recover from.
   startDispatchBudgetReconciler();
-
-  const port = config.port;
-  app.listen(port, () => {
-    console.log(`✅ Orchestrator HTTP on port ${port}`);
-    console.log(`   Health: http://localhost:${port}/health`);
-    console.log('✅ Orchestrator ready');
-  });
+  console.log('✅ Orchestrator ready');
 }
 
 main().catch((err) => {
