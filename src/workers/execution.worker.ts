@@ -1,4 +1,5 @@
 import { randomBytes } from 'crypto';
+import { stepDelayMs } from '../lib/step-delay';
 import { Worker, Job } from 'bullmq';
 import { connection, executionQueue, getAccountQueue } from '../queues/definitions';
 import { workerHealth } from '../health';
@@ -665,7 +666,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
     if (nextStep?.step_type === 'delay') {
       const dv = nextStep.configuration?.delay_value || nextStep.delay_value || 1;
       const du = nextStep.configuration?.delay_unit || nextStep.delay_unit || 'days';
-      const raw = new Date(Date.now() + calculateDelay(dv, du));
+      const raw = new Date(Date.now() + stepDelayMs(nextStep, execution_id));
       if (du === 'days' && sequence?.scheduled_start_time) {
         const tz = sequence.timezone || 'UTC';
         const [sH, sM] = sequence.scheduled_start_time.split(':').map(Number);
@@ -1028,7 +1029,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         if (skipNextStep?.step_type === 'delay') {
           const dv = skipNextStep.configuration?.delay_value || skipNextStep.delay_value || 1;
           const du = skipNextStep.configuration?.delay_unit || skipNextStep.delay_unit || 'days';
-          const rawDate = new Date(Date.now() + calculateDelay(dv, du));
+          const rawDate = new Date(Date.now() + stepDelayMs(skipNextStep, execution_id));
           if (du === 'days' && sequence?.scheduled_start_time) {
             const tz = sequence.timezone || 'UTC';
             const [sH, sM] = sequence.scheduled_start_time.split(':').map(Number);
@@ -1372,7 +1373,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
             if (skipNextStep?.step_type === 'delay') {
               const dv = skipNextStep.configuration?.delay_value || skipNextStep.delay_value || 1;
               const du = skipNextStep.configuration?.delay_unit || skipNextStep.delay_unit || 'days';
-              const rawDate = new Date(Date.now() + calculateDelay(dv, du));
+              const rawDate = new Date(Date.now() + stepDelayMs(skipNextStep, execution_id));
               if (du === 'days' && sequence?.scheduled_start_time) {
                 const tz = sequence.timezone || 'UTC';
                 const [sH, sM] = sequence.scheduled_start_time.split(':').map(Number);
@@ -1526,7 +1527,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
         const cfg = currentStep.configuration || {};
         const delayValue = cfg.delay_value || currentStep.delay_value || 1;
         const delayUnit = cfg.delay_unit || currentStep.delay_unit || 'days';
-        const delayMs = calculateDelay(delayValue, delayUnit);
+        const delayMs = stepDelayMs(currentStep, execution_id);
 
         // Verify delay was actually served (use execution_log anchor, NOT updated_at)
         const lastEntry = executionLog[executionLog.length - 1];
@@ -1560,7 +1561,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
           if (nextStep?.step_type === 'delay') {
             const nv = nextStep.configuration?.delay_value || nextStep.delay_value || 1;
             const nu = nextStep.configuration?.delay_unit || nextStep.delay_unit || 'days';
-            const rawDate = new Date(Date.now() + calculateDelay(nv, nu));
+            const rawDate = new Date(Date.now() + stepDelayMs(nextStep, execution_id));
             if (nu === 'days' && sequence?.scheduled_start_time) {
               const tz = sequence.timezone || 'UTC';
               const [sH, sM] = sequence.scheduled_start_time.split(':').map(Number);
@@ -2134,7 +2135,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
   if (nextStep?.step_type === 'delay') {
     const dv = nextStep.configuration?.delay_value || nextStep.delay_value || 1;
     const du = nextStep.configuration?.delay_unit || nextStep.delay_unit || 'days';
-    const rawDate = new Date(Date.now() + calculateDelay(dv, du));
+    const rawDate = new Date(Date.now() + stepDelayMs(nextStep, execution_id));
     if (du === 'days' && sequence?.scheduled_start_time) {
       const tz = sequence.timezone || 'UTC';
       const [sH, sM] = sequence.scheduled_start_time.split(':').map(Number);

@@ -1,4 +1,5 @@
 import { Worker, Job } from 'bullmq';
+import { stepDelayMs } from './lib/step-delay';
 import { randomBytes } from 'crypto';
 import { connection, executionQueue, batchQueue, scannerQueue, recoveryQueue, getAccountQueue } from './queues/definitions';
 import { supabase } from './supabase';
@@ -426,7 +427,7 @@ async function recoveryPass() {
     .select(`
       id, next_execution_at, execution_log, current_step_id,
       unipile_sequence_steps!unipile_sequence_executions_current_step_id_fkey(
-        step_type, delay_value, delay_unit, configuration
+        id, step_type, delay_value, delay_unit, configuration
       ),
       unipile_sequences!inner(client_id, use_bullmq)
     `)
@@ -443,15 +444,8 @@ async function recoveryPass() {
     const step = exec.unipile_sequence_steps as any;
     if (!step || step.step_type !== 'delay') continue;
 
-    let delayValue = step.delay_value || step.configuration?.delay_value || 1;
-    let delayUnit = step.delay_unit || step.configuration?.delay_unit || 'days';
-    
-    let delayMs = 0;
-    switch (delayUnit) {
-      case 'minutes': delayMs = delayValue * 60_000; break;
-      case 'hours': delayMs = delayValue * 3_600_000; break;
-      default: delayMs = delayValue * 86_400_000;
-    }
+    // Same wait as the worker computes for this execution (a random range stays stable per execution).
+    const delayMs = stepDelayMs(step, exec.id);
 
     const log = Array.isArray(exec.execution_log) ? exec.execution_log : [];
     const lastEntry = log[log.length - 1];
