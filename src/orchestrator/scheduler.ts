@@ -876,7 +876,7 @@ async function pullNewLeadsForToday(
     (firstIsEmail && hadEmail && emailAccounts.length === 0 && !fallbackEmail) ||
     (firstIsLinkedIn && hadLinkedIn && linkedInAccounts.length === 0 && !fallbackLinkedIn)
   ) {
-    console.warn(`[pull] sequence=${seq.id} skipped: every ${firstIsEmail ? 'email' : 'LinkedIn'} sender needs reconnecting`);
+    console.warn(`[pull] sequence=${seq.id} skipped: every ${firstIsEmail ? "email" : "LinkedIn"} sender is resting or needs reconnecting`);
     return;
   }
 

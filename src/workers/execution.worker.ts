@@ -23,6 +23,27 @@ import { engagePost } from '../lib/unipile-engage-post';
 import { BatchWriter } from '../lib/batch-db';
 import { resolveStepContent, invitationNote } from '../lib/ab-variants';
 import { isPhantomMessageResult, isLinkedInMessageFollowUp } from '../lib/linkedin-helpers';
+
+// Acceptance gate tuning (post-invitation follow-up messages). A regular
+// follow-up message can only land on a 1st-degree connection, so if the invite
+// hasn't been accepted yet we wait instead of firing a doomed attempt. Bounded
+// so a never-accepter eventually falls through to the normal send path.
+const ACCEPTANCE_MAX_WAIT_MS = 21 * 24 * 60 * 60 * 1000; // wait up to 21 days from the invite
+const ACCEPTANCE_RECHECK_MS = 12 * 60 * 60 * 1000;       // re-check ~twice a day while waiting
+const INVITE_RETRY_LATER_MS = 7 * 24 * 60 * 60 * 1000;    // cannot_resend_yet: try that person again in a week
+
+/** Most recent linkedin_invitation executed_at (ms) found in an execution_log, or null. */
+function lastInvitationAtFromLog(log: any[]): number | null {
+  if (!Array.isArray(log)) return null;
+  let latest: number | null = null;
+  for (const entry of log) {
+    if (entry?.step_type === 'linkedin_invitation' && entry?.executed_at) {
+      const t = new Date(entry.executed_at).getTime();
+      if (!Number.isNaN(t) && (latest === null || t > latest)) latest = t;
+    }
+  }
+  return latest;
+}
 import { releaseDispatchSlot } from '../orchestrator/dispatch-budget';
 import {
   describeUnipileError,
@@ -1175,6 +1196,20 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
   // 11. Daily limit check
   let preIncrementedAccountId: string | null = null;
   let preIncrementedMessageType: string | null = null;
+  // Give back a counted send when the step ends without sending (e.g. waiting for an invite to be accepted).
+  const rollbackPreIncrement = async () => {
+    if (!preIncrementedAccountId) return;
+    try {
+      await supabase.rpc('rollback_daily_limit_increment', {
+        p_account_id: preIncrementedAccountId,
+        p_action_type: preIncrementedMessageType,
+        p_date: new Date().toISOString().split('T')[0],
+      });
+    } catch (e: any) {
+      console.warn(`⚠️ Failed to rollback daily limit for ${preIncrementedAccountId}:`, e.message);
+    }
+    preIncrementedAccountId = null;
+  };
 
   if (SENDING_STEP_TYPES.includes(currentStep.step_type)) {
     const messageType = currentStep.step_type === 'email' ? 'emails'
@@ -1262,6 +1297,38 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
 
         if (result.success) {
           nextStepId = await nextAfter(currentStep.id);
+        } else if (/cannot_resend_yet/i.test(result.error || '')) {
+          // LinkedIn won't take an invite to this person right now (temporary provider limit). Don't lose
+          // the person: give the counted invite back, try them again in a week, and free today's new-person
+          // slot so the day is filled with the next person instead.
+          await rollbackPreIncrement();
+          const retryAt = new Date(Date.now() + INVITE_RETRY_LATER_MS).toISOString();
+          await supabase.from('unipile_sequence_executions')
+            .update({
+              next_execution_at: retryAt,
+              execution_log: [...executionLog, {
+                step_id: currentStep.id,
+                step_type: 'linkedin_invitation',
+                action: 'invite_retry_later',
+                reason: 'cannot_resend_yet',
+                executed_at: new Date().toISOString(),
+              }],
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', execution_id);
+          const contactIdForSlot = (execution as any).contact_id;
+          if (contactIdForSlot) {
+            const tz = (execution as any).unipile_sequences?.timezone || 'Europe/Amsterdam';
+            let localDate = new Date().toISOString().slice(0, 10);
+            try { localDate = new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date()); } catch { /* keep UTC date */ }
+            await supabase.from('unipile_sequence_daily_leads')
+              .delete()
+              .eq('unipile_sequence_id', (execution as any).unipile_sequence_id)
+              .eq('contact_id', contactIdForSlot)
+              .eq('date', localDate);
+          }
+          console.log(`⏳ [${execution_id}] invite not possible yet (cannot_resend_yet); retry ${retryAt}, slot freed`);
+          return;
         } else {
           stepError = result.error || 'Unknown error';
           if (result.error?.toLowerCase().includes('already connected')) {
@@ -1321,6 +1388,58 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
           }
         }
 
+        // ── Acceptance gate: regular (non-InMail) follow-up messages ─────────
+        // A normal follow-up message can only land on a 1st-degree connection.
+        // If this message follows an invitation the lead hasn't accepted yet,
+        // DEFER and re-check later instead of firing a doomed attempt (which
+        // would phantom-skip and waste a LinkedIn action + an orchestrator
+        // dispatch slot). Bounded to ACCEPTANCE_MAX_WAIT_MS from the invite;
+        // past that we fall through to the normal send (which phantom-guards and
+        // advances), so a never-accepter still progresses and a genuine
+        // connection is never permanently skipped. Fail-open: a check error or a
+        // "connected" result both fall through to the send below. InMail can
+        // reach non-connections, so it bypasses the gate entirely.
+        if (isFollowUp && !(cfg.use_inmail || false)) {
+          try {
+            const lastInviteMs = lastInvitationAtFromLog(executionLog);
+            if (lastInviteMs && Date.now() - lastInviteMs < ACCEPTANCE_MAX_WAIT_MS) {
+              const { data: acceptedEvt } = await (supabase
+                .from('unipile_message_events')
+                .select('id')
+                .eq('execution_id', execution_id)
+                .eq('event_type', 'invitation_accepted') as any).maybeSingle();
+              if (!acceptedEvt) {
+                const conn = await checkConnection({ account_id: accountId, lead });
+                if (conn?.success && conn.connected === false) {
+                  await rollbackPreIncrement();
+                  const recheckAt = new Date(Date.now() + ACCEPTANCE_RECHECK_MS).toISOString();
+                  await supabase.from('unipile_sequence_executions')
+                    .update({
+                      next_execution_at: recheckAt,
+                      execution_log: [...executionLog, {
+                        step_id: currentStep.id,
+                        step_type: 'linkedin_message',
+                        action: 'waiting_for_acceptance',
+                        executed_at: new Date().toISOString(),
+                      }],
+                      updated_at: new Date().toISOString(),
+                    })
+                    .eq('id', execution_id);
+                  console.log(`⏳ [${execution_id}] follow-up message deferred — invite not accepted yet; recheck ${recheckAt}`);
+                  return;
+                }
+                // Connected (send) or check failed (fail-open → send). Reuse a
+                // chat_id the connection check resolved, if we don't have one.
+                if (conn?.connected && (conn as any).chat_id && !chatId) chatId = (conn as any).chat_id;
+              }
+            }
+          } catch (gateErr: any) {
+            // Fail-open: never let the gate block a send. Worst case we attempt
+            // a send that the phantom guard handles, exactly as before this gate.
+            console.warn(`⚠️ [${execution_id}] acceptance gate errored, proceeding to send:`, gateErr?.message);
+          }
+        }
+
         const result = await sendLinkedInMessage({
           account_id: accountId,
           lead,
@@ -1331,6 +1450,34 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
           // are always phantoms (the connection already exists).
           allowInviteFallback: !isFollowUp,
         });
+
+        // Not-connected guard: the recipient isn't a 1st-degree connection (invite not
+        // accepted yet, or they disconnected so the stored chat 404s). Defer and re-check
+        // later instead of recording a failed send. Covers the cases the pre-send
+        // acceptance gate can't see (e.g. a follow-up with no prior invitation in-log).
+        // Bounded: past ACCEPTANCE_MAX_WAIT_MS from the invite (or from the first touch when there was
+        // no invite) it falls through and the person completes as not connected.
+        const waitFromMs = lastInvitationAtFromLog(executionLog)
+          ?? ((execution as any).first_touch_at ? new Date((execution as any).first_touch_at).getTime() : Date.now());
+        if ((result as any)?.notConnected && Date.now() - waitFromMs < ACCEPTANCE_MAX_WAIT_MS) {
+          await rollbackPreIncrement();
+          const recheckAt = new Date(Date.now() + ACCEPTANCE_RECHECK_MS).toISOString();
+          await supabase.from('unipile_sequence_executions')
+            .update({
+              next_execution_at: recheckAt,
+              execution_log: [...executionLog, {
+                step_id: currentStep.id,
+                step_type: 'linkedin_message',
+                action: 'waiting_for_acceptance',
+                reason: 'recipient_not_connected',
+                executed_at: new Date().toISOString(),
+              }],
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', execution_id);
+          console.log(`⏳ [${execution_id}] message recipient not connected; deferred to ${recheckAt}`);
+          return;
+        }
 
         // Phantom guard: invitation_id with no message_id / chat_id means the sender fell
         // back to the LinkedIn invitation endpoint instead of sending a real message.
