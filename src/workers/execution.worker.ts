@@ -22,7 +22,7 @@ import { unipileFetch } from '../lib/unipile-fetch';
 import { engagePost } from '../lib/unipile-engage-post';
 import { BatchWriter } from '../lib/batch-db';
 import { resolveStepContent, invitationNote } from '../lib/ab-variants';
-import { isPhantomMessageResult, isLinkedInMessageFollowUp } from '../lib/linkedin-helpers';
+import { isPhantomMessageResult, isLinkedInMessageFollowUp, isNotDueYet } from '../lib/linkedin-helpers';
 
 // Acceptance gate tuning (post-invitation follow-up messages). A regular
 // follow-up message can only land on a 1st-degree connection, so if the invite
@@ -1196,17 +1196,17 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
   // 11. Daily limit check
   let preIncrementedAccountId: string | null = null;
   let preIncrementedMessageType: string | null = null;
-  // Give back a counted send when the step ends without sending (e.g. waiting for an invite to be accepted).
+  // Give back a counted send when the step ends without sending AND without a failed/skipped step
+  // result (e.g. waiting for an invite to be accepted). When such a result IS recorded, the DB trigger
+  // trg_auto_rollback_failed_limit gives it back: calling this too would count it back twice.
   const rollbackPreIncrement = async () => {
-    if (!preIncrementedAccountId) return;
-    try {
-      await supabase.rpc('rollback_daily_limit_increment', {
-        p_account_id: preIncrementedAccountId,
-        p_action_type: preIncrementedMessageType,
-        p_date: new Date().toISOString().split('T')[0],
-      });
-    } catch (e: any) {
-      console.warn(`⚠️ Failed to rollback daily limit for ${preIncrementedAccountId}:`, e.message);
+    if (!preIncrementedAccountId || !preIncrementedMessageType) return;
+    const { error: rollbackError } = await supabase.rpc('rollback_daily_limit_increment', {
+      p_account_id: preIncrementedAccountId,
+      p_message_type: preIncrementedMessageType,
+    });
+    if (rollbackError) {
+      console.error(`❌ [${execution_id}] Failed to give back the daily count for ${preIncrementedAccountId}:`, rollbackError.message);
     }
     preIncrementedAccountId = null;
   };
@@ -1340,17 +1340,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
               await supabase.from('unipile_sequence_executions')
                 .update({ status: 'completed', updated_at: new Date().toISOString() })
                 .eq('id', execution_id);
-              if (preIncrementedAccountId) {
-                try {
-                  await supabase.rpc('rollback_daily_limit_increment', {
-                    p_account_id: preIncrementedAccountId,
-                    p_action_type: preIncrementedMessageType,
-                    p_date: new Date().toISOString().split('T')[0],
-                  });
-                } catch (e: any) {
-                  console.warn(`⚠️ Failed to rollback daily limit for ${preIncrementedAccountId}:`, e.message);
-                }
-              }
+              await rollbackPreIncrement();
               return;
             }
           }
@@ -1504,18 +1494,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
           });
           await stepResultWriter.flush();
 
-          if (preIncrementedAccountId) {
-            try {
-              await supabase.rpc('rollback_daily_limit_increment', {
-                p_account_id: preIncrementedAccountId,
-                p_action_type: preIncrementedMessageType,
-                p_date: new Date().toISOString().split('T')[0],
-              });
-              console.log(`↩️ [${execution_id}] Daily limit rolled back (phantom_message_guard)`);
-            } catch (e: any) {
-              console.warn(`⚠️ Failed to rollback daily limit for ${preIncrementedAccountId}:`, e.message);
-            }
-          }
+          // The counted send is given back by trg_auto_rollback_failed_limit (failed/skipped result).
 
           // Advance per skip semantics — same logic as the normal success advance path.
           const skipNextStepId = await nextAfter(currentStep.id);
@@ -1992,17 +1971,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
   // 11-soft. An optional step Layer added later failed: record it and move on (never pause or
   // complete the person for it; their emails keep going).
   if (stepError && currentStep.configuration?.layer_soft === true) {
-    if (preIncrementedAccountId) {
-      try {
-        await supabase.rpc('rollback_daily_limit_increment', {
-          p_account_id: preIncrementedAccountId,
-          p_action_type: preIncrementedMessageType,
-          p_date: new Date().toISOString().split('T')[0],
-        });
-      } catch (e: any) {
-        console.warn(`⚠️ Failed to rollback daily limit for ${preIncrementedAccountId}:`, e.message);
-      }
-    }
+    // The counted send is given back by trg_auto_rollback_failed_limit (failed/skipped result).
     await stepResultWriter.add({
       execution_id,
       step_id: currentStep.id,
@@ -2024,17 +1993,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
   // 11a. Account-level failure: pause, never complete. Must run before 11b,
   // which treats any "profile fetch failed: 4xx" (incl. 401) as terminal.
   if (stepError && isAccountLevelError(stepError)) {
-    if (preIncrementedAccountId) {
-      try {
-        await supabase.rpc('rollback_daily_limit_increment', {
-          p_account_id: preIncrementedAccountId,
-          p_action_type: preIncrementedMessageType,
-          p_date: new Date().toISOString().split('T')[0],
-        });
-      } catch (e: any) {
-        console.warn(`⚠️ Failed to rollback daily limit for ${preIncrementedAccountId}:`, e.message);
-      }
-    }
+    await rollbackPreIncrement();
     const isEmailStep = currentStep.step_type === 'email';
     await pauseExecutionForAccountError({
       executionId: execution_id, executionLog,
@@ -2052,17 +2011,7 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
     const completedReason = getConnectionStatusReason(stepError);
     console.log(`🔌 Connection status error for ${execution_id} (${completedReason}): ${stepError}`);
 
-    if (preIncrementedAccountId) {
-      try {
-        await supabase.rpc('rollback_daily_limit_increment', {
-          p_account_id: preIncrementedAccountId,
-          p_action_type: preIncrementedMessageType,
-          p_date: new Date().toISOString().split('T')[0],
-        });
-      } catch (e: any) {
-        console.warn(`⚠️ Failed to rollback daily limit for ${preIncrementedAccountId}:`, e.message);
-      }
-    }
+    await rollbackPreIncrement();
 
     await stepResultWriter.add({
       execution_id,
@@ -2176,18 +2125,8 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
     await stepResultWriter.flush();
   }
 
-  // 13. Rollback daily limit on failure
-  if (!stepSuccess && preIncrementedAccountId) {
-    try {
-      await supabase.rpc('rollback_daily_limit_increment', {
-        p_account_id: preIncrementedAccountId,
-        p_action_type: preIncrementedMessageType,
-        p_date: new Date().toISOString().split('T')[0],
-      });
-    } catch (e: any) {
-      console.warn(`⚠️ Failed to rollback daily limit for ${preIncrementedAccountId}:`, e.message);
-    }
-  }
+  // 13. Daily limit on failure
+  // The counted send is given back by trg_auto_rollback_failed_limit (failed/skipped result).
 
   // 14. Insert message_sent event for email steps (powers inbox/unibox display)
   if (stepSuccess && currentStep.step_type === 'email' && stepResult) {
@@ -2455,7 +2394,7 @@ export function createAccountWorker(
       if (stepId) {
         const { data: freshRow } = await supabase
           .from('unipile_sequence_executions')
-          .select('status, current_step_id')
+          .select('status, current_step_id, next_execution_at')
           .eq('id', execution_id)
           .single();
 
@@ -2465,6 +2404,11 @@ export function createAccountWorker(
         }
         if (freshRow.current_step_id !== stepId) {
           console.log(`🪦 [stale-job] exec=${execution_id} step=${stepId} reason=step_advanced (current=${freshRow.current_step_id})`);
+          return;
+        }
+        // An earlier duplicate already moved this person to later (e.g. the invite isn't accepted yet).
+        if (isNotDueYet(freshRow.next_execution_at)) {
+          console.log(`🪦 [stale-job] exec=${execution_id} step=${stepId} reason=not_due_yet (next=${freshRow.next_execution_at})`);
           return;
         }
         const { data: existingResult } = await (supabase
@@ -2684,6 +2628,13 @@ export function startExecutionWorker() {
         .select('next_execution_at, current_step_id, assigned_linkedin_account_id, unipile_sequences(timezone, active_days, scheduled_start_time, scheduled_end_time), unipile_sequence_steps!unipile_sequence_executions_current_step_id_fkey(step_type)')
         .eq('id', execution_id)
         .single();
+      // The orchestrator can queue the same person several times while LinkedIn pacing holds the first
+      // job back. Once one of those moved the person to later, the others must stop here: each one would
+      // check the LinkedIn profile again and use up a daily send (2026-12-17: 50 counted, 1 sent).
+      if (isNotDueYet((seqRow as any)?.next_execution_at)) {
+        console.log(`🪦 [stale-job queue=outreach-executions] exec=${execution_id} reason=not_due_yet (next=${(seqRow as any).next_execution_at})`);
+        return;
+      }
       const seqMeta = (seqRow as any)?.unipile_sequences;
       const guard = isWithinActiveWindow(seqMeta);
       if (!guard.ok) {

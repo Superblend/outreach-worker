@@ -33,3 +33,13 @@ export function isLinkedInMessageFollowUp(
     executionLog.some((l: any) => l.step_id === s.id && l.action === 'completed'),
   );
 }
+
+/**
+ * True when a person's next step was moved to later than now, so a queued job for them is a leftover
+ * duplicate. The minute of slack covers jobs that fire right at their planned time.
+ */
+export function isNotDueYet(nextExecutionAt: string | null | undefined, now = Date.now(), slackMs = 60_000): boolean {
+  if (!nextExecutionAt) return false;
+  const t = Date.parse(nextExecutionAt);
+  return !Number.isNaN(t) && t - now > slackMs;
+}
