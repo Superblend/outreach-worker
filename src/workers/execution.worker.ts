@@ -1030,26 +1030,6 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
     }
   }
 
-  // 9b. Engaged on LinkedIn → the email track stops (2026-12-21). Someone who accepted
-  // the invite is in a LinkedIn conversation now; another email on top of that reads like
-  // a bot ("email + invite + email in 5 days"). Their remaining email steps are skipped
-  // and the LinkedIn steps go on. Runs before the daily count, and records no step result,
-  // so nothing is counted or given back. A reply on either channel already completes the
-  // whole run (9). Off switch: EMAIL_STOPS_ON_ACCEPT=false.
-  if (currentStep.step_type === 'email' && process.env.EMAIL_STOPS_ON_ACCEPT !== 'false') {
-    const { data: acceptedEvt } = await (supabase
-      .from('unipile_message_events')
-      .select('id')
-      .eq('execution_id', execution_id)
-      .eq('event_type', 'invitation_accepted')
-      .limit(1) as any).maybeSingle();
-    if (acceptedEvt) {
-      console.log(`🔗 [${execution_id}] Invite accepted (event ${acceptedEvt.id}): email step ${currentStep.id} skipped, LinkedIn track continues`);
-      await advanceSoft(currentStep, 'engaged_on_linkedin');
-      return;
-    }
-  }
-
   // 10. Email missing-address guard
   // Must run before daily-limit increment and before any Unipile API call.
   // Contact records often have no email; skip cleanly rather than burning retries.
@@ -1208,6 +1188,35 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
             .update({ status: 'completed', completed_reason: decision.reason, execution_log: [...executionLog, logEntry], updated_at: new Date().toISOString() })
             .eq('id', execution_id);
         }
+        return;
+      }
+    }
+  }
+
+  // 10c. Per-person minimum gap (2026-12-21): never two messages to one person within
+  // MIN_TOUCH_GAP_HOURS (default 48), across channels (email, invite, LinkedIn message;
+  // profile visits and post likes don't count), so email and LinkedIn interleave instead
+  // of landing on the same day. Runs before the daily count: a deferred step takes no
+  // slot, so the day's capacity stays free for other people, and nothing is skipped,
+  // only moved. A person's first message is never held (there is nothing before it).
+  if (['email', 'linkedin_message', 'linkedin_invitation'].includes(currentStep.step_type)) {
+    const gapH = Number(process.env.MIN_TOUCH_GAP_HOURS ?? 48);
+    if (gapH > 0) {
+      const { data: lastSend } = await (supabase
+        .from('unipile_step_results')
+        .select('created_at, executed_at, step_type')
+        .eq('execution_id', execution_id)
+        .eq('status', 'success')
+        .in('step_type', ['email', 'email_followup', 'linkedin_message', 'linkedin_invitation'])
+        .order('created_at', { ascending: false })
+        .limit(1) as any).maybeSingle();
+      const lastMs = lastSend ? Date.parse(lastSend.executed_at || lastSend.created_at || '') : NaN;
+      if (Number.isFinite(lastMs) && Date.now() - lastMs < gapH * 3_600_000) {
+        const at = await enforceTimeWindow(new Date(lastMs + gapH * 3_600_000), sequence);
+        await supabase.from('unipile_sequence_executions')
+          .update({ next_execution_at: at.toISOString(), updated_at: new Date().toISOString() })
+          .eq('id', execution_id);
+        console.log(`⏸️ [${execution_id}] ${currentStep.step_type} held to ${at.toISOString()}: last message to this person was ${Math.round((Date.now() - lastMs) / 3_600_000)}h ago (min ${gapH}h)`);
         return;
       }
     }
