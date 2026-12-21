@@ -2,6 +2,7 @@ import { config } from '../config';
 import { unipileFetch } from './unipile-fetch';
 import { resolveAccountRow, describeUnipileError } from './account-errors';
 import { normalizeAndReplace } from './variable-replace';
+import { pickProfileSignals } from './invite-note-test';
 
 interface SendLinkedInInvitationParams {
   account_id: string;
@@ -60,6 +61,7 @@ export async function sendLinkedInInvitation(params: SendLinkedInInvitationParam
   }
 
   const resolvedProfileUrl = lead.linkedin || lead.linkedin_url || null;
+  const profileSignals = pickProfileSignals(profileData);
   const personalizedMessage = params.message ? normalizeAndReplace(params.message, lead) : '';
 
   // Send invitation
@@ -117,5 +119,7 @@ export async function sendLinkedInInvitation(params: SendLinkedInInvitationParam
     resolved_profile_url: resolvedProfileUrl,
     sent_from_unipile_account: unipileAccountId,
     personalized_message: personalizedMessage,
+    profile_signals: profileSignals,
   };
 }
+

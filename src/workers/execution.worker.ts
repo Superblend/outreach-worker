@@ -22,6 +22,7 @@ import { unipileFetch } from '../lib/unipile-fetch';
 import { engagePost } from '../lib/unipile-engage-post';
 import { BatchWriter } from '../lib/batch-db';
 import { resolveStepContent, invitationNote } from '../lib/ab-variants';
+import { inviteNoteArm, withoutNote } from '../lib/invite-note-test';
 import { isPhantomMessageResult, isLinkedInMessageFollowUp, isNotDueYet } from '../lib/linkedin-helpers';
 
 // Acceptance gate tuning (post-invitation follow-up messages). A regular
@@ -869,6 +870,15 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
     console.log(`✏️ [${execution_id}] Using the per-person message for step ${currentStep.id} (by ${content.overrideBy || 'founder'})`);
   } else if (abVariant) {
     console.log(`🧪 [${execution_id}] A/B variant ${abVariant} for step ${currentStep.id}`);
+  }
+  // Invite-note test (lib/invite-note-test.ts, per campaign, off by default): a share of invites goes out
+  // without a note. Same number of invites; a note the founder wrote by hand always goes out.
+  const inviteArm = currentStep.step_type === 'linkedin_invitation'
+    ? inviteNoteArm((execution as any).unipile_sequences?.configuration, execution_id, content.usedOverride ? (content.overrideBy || 'founder') : null)
+    : null;
+  if (inviteArm === 'no_note') {
+    currentStep.configuration = withoutNote(currentStep.configuration);
+    console.log(`🧪 [${execution_id}] Invite-note test: this invite goes out without a note`);
   }
 
   // Auto-resolve missing LinkedIn account for LinkedIn steps
@@ -2114,6 +2124,8 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
       resolved_profile_url: stepResult?.resolved_profile_url || null,
       sent_from_unipile_account: stepResult?.sent_from_unipile_account || null,
       personalized_message: stepResult?.personalized_message || null,
+      ...(inviteArm ? { invite_arm: inviteArm } : {}),
+      ...(stepResult?.profile_signals ? { profile_signals: stepResult.profile_signals } : {}),
       ...(abVariant ? { ab_variant: abVariant } : {}),
       ...(stepError ? { error: stepError } : {}),
     };
