@@ -1030,6 +1030,26 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
     }
   }
 
+  // 9b. Engaged on LinkedIn → the email track stops (2026-12-21). Someone who accepted
+  // the invite is in a LinkedIn conversation now; another email on top of that reads like
+  // a bot ("email + invite + email in 5 days"). Their remaining email steps are skipped
+  // and the LinkedIn steps go on. Runs before the daily count, and records no step result,
+  // so nothing is counted or given back. A reply on either channel already completes the
+  // whole run (9). Off switch: EMAIL_STOPS_ON_ACCEPT=false.
+  if (currentStep.step_type === 'email' && process.env.EMAIL_STOPS_ON_ACCEPT !== 'false') {
+    const { data: acceptedEvt } = await (supabase
+      .from('unipile_message_events')
+      .select('id')
+      .eq('execution_id', execution_id)
+      .eq('event_type', 'invitation_accepted')
+      .limit(1) as any).maybeSingle();
+    if (acceptedEvt) {
+      console.log(`🔗 [${execution_id}] Invite accepted (event ${acceptedEvt.id}): email step ${currentStep.id} skipped, LinkedIn track continues`);
+      await advanceSoft(currentStep, 'engaged_on_linkedin');
+      return;
+    }
+  }
+
   // 10. Email missing-address guard
   // Must run before daily-limit increment and before any Unipile API call.
   // Contact records often have no email; skip cleanly rather than burning retries.
