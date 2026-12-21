@@ -768,7 +768,11 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
     (firstStep?.step_type === 'conditional' &&
       (firstStep.configuration?.condition_type ?? 'already_connected') !== 'has_email');
 
-  if (isFirstStep && firstStep && firstStepNeedsConnCheck) {
+  // Already a 1st-degree connection when they entered the campaign (relationship = 'first_degree', set by the
+  // database on insert): their invitation is skipped below, so an invitation first step must not complete them.
+  const isFirstDegree = (execution as any).relationship === 'first_degree';
+
+  if (isFirstStep && firstStep && firstStepNeedsConnCheck && !(isFirstDegree && firstStep.step_type === 'linkedin_invitation')) {
     const linkedInAccountId = assignedLinkedInAccountId ||
       firstStep.configuration?.account_id ||
       steps.find((s: any) => LINKEDIN_STEP_TYPES.includes(s.step_type))?.configuration?.account_id;
@@ -853,6 +857,13 @@ async function executeStep(execution_id: string, stepResultWriter: BatchWriter, 
   }
 
   console.log(`🔄 [${execution_id}] Step: ${currentStep.step_type} (${currentStep.id})`);
+
+  // First-degree connection: no connection request and no intro profile visit. The person moves on to the next step
+  // (normally the LinkedIn message) with its usual wait; nothing is sent and no daily count is used.
+  if (isFirstDegree && (currentStep.step_type === 'linkedin_invitation' || currentStep.step_type === 'linkedin_profile_visit')) {
+    await advanceSoft(currentStep, 'first_degree');
+    return;
+  }
 
   // Words for this step. Per-person message (step_overrides: the founder, or Layer
   // approved by the founder, rewrote this step for this one person) beats an A/B
